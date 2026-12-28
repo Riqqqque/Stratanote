@@ -1,0 +1,48 @@
+﻿# Shared notes
+
+The desktop editor works without this service. Use the service only for notes you explicitly want other people or tools to see. For your own devices, [Vault sync](VAULT-SYNC.md) can explicitly connect an entire folder to the owner's private workspace. For friends, **Shared notes** presents only the notes granted to their identity. It never scans your local vault, follows file paths, fetches attachments or reads linked notes from disk.
+
+## Start a private instance
+
+Run one server per data directory. Use a private directory outside your notes, project and web root. It holds the owner's key, all shared content, invitation and identity records, and revision history. The server needs Node 24.2 or later and no npm packages. From the project root in PowerShell run
+
+```powershell
+$env:STRATANOTE_DATA = Join-Path $HOME 'Stratanote-private'
+$env:STRATANOTE_OWNER = 'Sam'
+node sharing/server.mjs
+```
+
+The default listener is http://127.0.0.1:4386. The first start creates `owner.key` in that directory. Enter that key only in the owner's desktop connection to the trusted instance. Never put it in chat, a friend invite or an agent configuration. Restrict the directory to the account running the service. The server stores plain Markdown content and all revisions in `state.json`. It stores only hashes of friend credentials, agent credentials and invitation codes.
+
+To use Compose instead, precreate the directory and grant the container's node user (UID 1000) read and write access. With the same environment variables run `docker compose -f sharing/compose.yaml up`. The host port is bound to loopback. The container's listener is reachable by other containers on its Compose network. Keep that network private. Never run both variants against the same directory.
+
+The owner can add notes in the desktop app. Alternatively, on the **first start** of the Node variant only, set `STRATANOTE_IMPORT` to a UTF-8 JSON file containing an explicit selection such as `[{"path":"Team/Ideas.md","text":"# Ideas"}]`. Remove the variable after importing. Nothing tracks the source file after import.
+
+## Invite a friend
+
+For clients outside this computer, the operator must supply a trusted HTTPS endpoint. Configure a TLS reverse proxy to forward only POST requests under `/api/` to the loopback listener. Set `STRATANOTE_ORIGIN` to the external HTTPS origin before starting the process. A custom hostname, provider-issued HTTPS address, or IP address with a valid trusted IP certificate works. Use the root origin without a subpath. Keep the backend port private, disable request-body and authorization logging, and apply request throttling at the proxy. For local testing leave the origin unset. Loopback invites are usable only on the same computer.
+
+The standalone server can also terminate TLS. Set both `STRATANOTE_TLS_CERT` and `STRATANOTE_TLS_KEY` to certificate chain and private key file paths and set `STRATANOTE_ORIGIN` to the matching HTTPS origin. Keep private keys outside the project and the shared data directory. Direct TLS keeps the same loopback listener. A remote site still needs an operator-managed route to the service. Configure the proxy to permit long-poll requests lasting at least eight seconds. Do not put an owner key in a URL.
+
+1. Connect as owner. Select the exact note paths to share, the person's role and an expiration. Send the generated link privately. Anyone holding it can claim it until first use, revocation or expiry. Expiration ranges from one second to seven days.
+2. Your friend selects **Join shared notes**, pastes the complete link or selects **Scan QR image** for an invitation screenshot, then verifies the endpoint, inviter, note list and access before joining. The server origin travels in the link. A name is a display label supplied by the participant. Verify identities through a trusted channel.
+3. New notes stay outside an existing grant. Only the selected notes and their history from invitation creation onward are visible. **The entire text of every selected note is shared**, including references, filenames or sensitive details typed into that text. Review the contents first.
+4. The owner can cancel pending invitations or revoke a person and all their agent identities. Revocation blocks future requests. Previously downloaded copies, manually saved text and disconnected clients cannot be remotely erased.
+
+## Agent access and edits
+
+See [MCP client setup](./MCP.md) for the local stdio bridge and configuration details.
+
+Agent writes are disabled by default. To permit them, set `STRATANOTE_AGENT_EDITS=1` on the server and restart it. Each person still has to select **Connect AI agent**, choose a subset of their notes and explicitly grant editing to that particular client. A read-only friend cannot grant editing. Turning off the server setting blocks existing agent writes too. Revoke past edit grants before re-enabling it if those grants should stay disabled. Only the owner or the corresponding person can revoke an agent.
+
+Every accepted edit has a per-note revision, author label, stable author ID, author kind and server timestamp. Both people and tools must supply the current revision. A stale write returns HTTP 409 with the current shared version. Read it and reconcile before retrying. Restoring an earlier accessible revision appends a new attributed revision. No history is removed.
+
+## Editing together
+
+Open shared workspaces receive scoped change notifications. A write carries its source revision. After losing connectivity, a client retries from its local outbox. Separate line replacements can merge automatically. Overlapping or ambiguous changes stay in **Shared notes** for review. Review or copy a draft before discarding it. Removing a note also invalidates affected grants. Recovery of an unsubmitted draft for a removed note is available while the identity remains authorized. A revoked session clears its shared cache and drafts when revocation is detected.
+
+This is revision-based collaboration. The editor has no remote cursors or per-character presence. The server retains full text, including prior revisions, independently of the local Trash. [Encrypted backups](../backup/README.md) cover the connected local Markdown folder only. Back up the server's access records and revision history separately.
+
+## Operational limits
+
+This is designed for small private groups. It keeps the workspace in memory, sends scoped snapshots, and rewrites the complete state atomically on each mutation. History retains every saved version. Allow space for the state and a temporary replacement on the same volume. The request body limit is 16 MiB. There is no distributed locking, automated retention, end-to-end encryption or automatic offsite backup. Stop the service before copying the entire private directory for backup. Restoring an older copy can also restore older permissions and previously used invitations. Review and revoke those before reconnecting clients.

@@ -1,0 +1,83 @@
+# Stratanote
+
+A Windows Markdown workspace. Your notes stay in an ordinary folder as UTF-8 .md files. The editor, search and graph work without a server, account or connection. There is no advertising, telemetry or paid tier.
+
+## Start
+
+[Download Stratanote for Windows x64](https://github.com/Riqqqque/Stratanote/releases/latest) and run the setup EXE. To check for a newer release, open **Settings ? Check for updates**. To install verified updates when you close the app, enable **Automatically update when I quit**. Both the first install and the upgrade from an unconfigured local preview require running setup once.
+
+Run `Stratanote.exe` on Windows 11 x64. The desktop uses Rust, Win32, Direct2D and DirectWrite. If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). It runs without a browser runtime or Node. Extract the entire portable ZIP and keep the fonts, sharing and licenses folders beside the executable. The Windows setup package installs for the current user. Pick **Open folder** or **Open example vault**. The example lives in its own local app data folder and never populates a personal vault. The last folder reopens on startup.
+
+The insertion caret blinks for five cycles, then stays visible until you type, click or refocus the window. Once the graph settles and local saves finish, the workspace waits for input. Connected sync, sharing, indexing and update checks can still do background work.
+
+Use the gear or Ctrl+, for Midnight (default dark), Charcoal or Paper. The bundled Inter typeface works offline. Change the width of the file pane or split by dragging its divider. Hover over a note to expose its actions. Right-click also opens them.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+N | Create a note. Enter a path such as Research/Map to create folders. |
+| Ctrl+O | Find a note by name or path. Use arrows and Enter. |
+| Ctrl+Shift+F | Search filenames and full text for all entered words. |
+| Ctrl+E | Toggle Markdown source and live formatting. |
+| Ctrl+B, Ctrl+I | Bold, italic |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+Enter | Follow the wiki link under the cursor. Shift-click to edit a link. |
+| Ctrl+G, Ctrl+Shift+G | Toggle the graph tab or a resizable graph split. |
+| Ctrl+Alt+B | Toggle linked mentions. |
+| F2 | Rename or move the current note using a vault-relative path. |
+| Ctrl+Delete | Confirm moving the current note to Trash. |
+| Ctrl+S, F5 | Save immediately or save and rescan. |
+| Ctrl+W | Close the active tab. |
+
+Start a link with [[ and accept a suggestion with Tab or Enter. Use [[Places/Ridge|the trail]], [[/Ridge]] for a root note or [[../Ridge]] relative to the current folder. Simple alias lists in frontmatter also resolve. Ambiguous links offer a choice and are left out of the graph until qualified. An unresolved local link creates a note when followed. Heading fragments are retained on rename. Link indexing covers wiki links, not ordinary Markdown web links. Live formatting handles common headings, emphasis, tasks, lists, quotes and code. HTML and remote resources are not rendered.
+
+In the graph, select Local for one hop, filter paths, drag the background to pan, scroll to zoom or drag nodes to pin them. Hover a node to highlight its neighbors and click to open. On the focused canvas use arrows, +/-, Home, [ and ] and Enter.
+
+For large folders the title list and a writable note can appear while the rest of the text is being indexed. The status bar reports progress. You can switch notes and search filenames immediately. Full-text results, link resolution, graph views, renames and synchronization need the complete index. If there are pending crash drafts, recovery takes priority before editing.
+
+## Saving and recovery
+
+A background writer journals local edits in the Windows profile. Markdown files are saved after 320 ms of inactivity, on blur and before normal close. A stale write is refused. Use **Keep drafts as copies** to save separate recovered files and reload the disk versions. Folder focus or F5 rescans files. The index is rebuilt in memory. Use one app instance per folder. Changes made in other tools while this window stays focused require a rescan to become visible.
+
+The Trash button restores removed notes to their original paths. Move aside any occupying file first. Hidden .stratanote/trash holds removed notes and displaced rename sources. Before a multi-file change, Stratanote records the expected versions in the Windows profile. On reopening the same folder it keeps a complete change or rolls back a partial one. If another program changed a file, Stratanote preserves the external edit and identifies the recovery record to review. This plaintext journal requires the original Windows profile and folder path. Drafts and cached shared notes are plaintext in the Windows profile. A sudden power loss can interrupt an in-flight draft write. Keep independent backups.
+
+### Switching from a WebView preview
+
+Resolve any outstanding conflicts and save your local drafts in the old app. Synchronize or copy pending shared edits before closing it. The native app opens the same Markdown folders, recognizes the old last-folder selection and uses the same Trash format. It leaves the old WebView profile intact. Preferences, unsent browser drafts, shared sign-ins and vault sync approvals do not transfer automatically. Reconnect only after reviewing the selected vault and server. Avoid running both versions against one folder.
+
+Hidden files, linked directories, non-UTF-8 files and non-Markdown attachments are excluded. Case-only renames are rejected. Mixed line endings normalize on editing. A file that changes at the instant Windows replaces it can leave the displaced version in Trash. Review any warning before continuing.
+
+## Optional connections
+
+For your own devices, open **Settings → Vault sync**. [Review a private server and enable sync](sharing/VAULT-SYNC.md) only if you want all eligible Markdown in this folder to go to that server. The second device can start from an empty folder. Simultaneous changes and deletions can require your decision.
+
+[Shared notes](sharing/README.md) run in a separate workspace with invitations, scoped access, attribution, history and conflict review. [Connect AI agent](sharing/MCP.md) creates an individual MCP configuration for the selected notes. Use Node 24 for the optional server and bridge. No service starts with the app. Grant only the access needed. A shared note includes everything typed into its contents. Check it before sharing.
+
+Use **Settings → Backups and export** to make an [encrypted incremental backup](backup/README.md) or restore to a separate, empty folder. Choose a dedicated local or mirrored folder, Google Drive API or WebDAV. The native backup worker starts on demand. Keep the passphrase separately. Use **Version history → Verify** to check a whole version. Private GitHub export is a separate, plaintext snapshot. A local save, successful synchronization and the last backup time describe independent events.
+
+[Windows updates](UPDATES.md) use a signed release channel. Automatic checks and installation on quit require opt-in. Development builds without a distributor key and channel show that updates are unavailable.
+
+## Build and check
+
+Use Windows x64, stable Rust MSVC, Visual Studio C++ Build Tools, the Windows SDK, Node 24 and npm. Run these commands from the project root.
+
+```powershell
+npm ci
+npm run desktop
+cargo test --release --locked --manifest-path native/Cargo.toml -j 2 -- --test-threads=1
+cargo test --release --locked --manifest-path native/Cargo.toml -j 2 -- --ignored --exact archive::tests::legacy_round_trip --test-threads=1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/native-desktop.ps1
+npm test
+node --test --test-concurrency=1 "sharing/*.test.mjs" "backup/*.test.mjs"
+```
+
+Run `native/target/stage/Stratanote.exe`. The build regenerates the Windows cloud icon from `src-tauri/icons/mark.svg`, prepares icon masks, checks the font and collects third-party licenses. The native editor, graph, and backup tools run in the desktop process. The optional MCP bridge and self-hosted server run separately.
+
+### Desktop checks
+
+The desktop test runs offscreen with isolated folders under `artifacts` and deliberately terminates one test instance to check recovery. The test prints its scratch path. After reviewing results remove only that run's temporary data. Never set `STRATANOTE_TEST_VAULT` to a real folder or start test builds with a personal profile.
+
+For rendering checks run `powershell -NoProfile -ExecutionPolicy Bypass -File tests/measure-native.ps1 -ScreenshotsOnly`. The complete benchmark accepts `-OldExe` for a previously built WebView comparison and uses fresh synthetic vaults. Start with an empty `artifacts/native/run`. The former implementation remains available via `npm run desktop:webview` for regression comparisons. It is excluded from the native package.
+
+See [Windows updates](UPDATES.md) for packaging, signing and upgrade checks.
+
+For a matched native comparison, first run `node tests/native-fixtures.mjs` with an empty `artifacts/native/run`. Pass two fixture-aware executables to `powershell -NoProfile -ExecutionPolicy Bypass -File tests/idle-native.ps1 -Before <old.exe> -After <new.exe> -Cases "editor,background,bench1000,bench10000" -Output <new.csv>`. The test runs offscreen, simulates focus and records process CPU time, cycle deltas, working set and private commit. Use `-ResponseOnly -Repeats 3` for alternating timing runs and `-Capture` for screenshots. Remove only the generated fixture tree after the runs. CPU percentages cover the sampling interval. A zero CPU time delta alone can miss small amounts of work.

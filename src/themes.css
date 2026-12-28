@@ -1,0 +1,97 @@
+:root {
+  --bg: #1e1e1e;
+  --panel: #292929;
+  --input: #181818;
+  --ink: #dadada;
+  --strong: #eee;
+  --sub: #bdbdbd;
+  --fill: #7654c6;
+  --hover: #383838;
+  --selected: #483961;
+}
+:root[data-theme='mint'] {
+  --bg: #000000;
+  --side: #000000;
+  --panel: #111111;
+  --input: #0a0a0a;
+  --ink: #e1e3e8;
+  --strong: #f1f3f7;
+  --sub: #c5c6ca;
+  --dim: #a3a3a3;
+  --line: #171717;
+  --accent: #60a5fa;
+  --fill: #245ed2;
+  --hover: #141414;
+  --selected: #1c1c1d;
+}
+:root[data-theme='paper'] {
+  color-scheme: light;
+  --bg: #fffefa;
+  --side: #f3f3f0;
+  --panel: #fff;
+  --input: #fcfcfb;
+  --ink: #303743;
+  --strong: #171e27;
+  --sub: #464f5b;
+  --dim: #5c6470;
+  --line: #dcdeda;
+  --accent: #6140ad;
+  --fill: #6344ae;
+  --hover: #e6e7e5;
+  --selected: #e4def7;
+}
+:root[data-theme='paper'] .sn-sharing [role='alert']:not(:empty) {
+  color: #91391b;
+}
+:root[data-theme='paper'] .sn-sharing button.share-danger {
+  background: #fae3e0;
+  color: #8a281e;
+}
+#app .note-graph input {
+  border: 0;
+  background: transparent;
+  padding: 0 5px;
+}
+#app .note-graph input:focus-visible {
+  outline: 0;
+}
+#modal .settings-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 13px 0;
+}
+#modal .settings-row select {
+  margin-left: auto;
+  background: var(--input);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 7px;
+  color: inherit;
+}
+#modal .settings-row input {
+  accent-color: var(--fill);
+}
+#modal small {
+  line-height: 1.5;
+  color: var(--dim);
+  display: block;
+}
+#modal hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 20px 0;
+}
+#empty img {
+  width: 66px;
+}
+#rail .pending {
+  color: var(--accent);
+}
+#modal button:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+.cm-content ::selection {
+  color: var(--strong);
+}

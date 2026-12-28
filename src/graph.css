@@ -1,0 +1,124 @@
+﻿.note-graph {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  background: var(--bg);
+  color: var(--sub);
+  overflow: hidden;
+  user-select: none;
+}
+.note-graph canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  cursor: grab;
+  touch-action: none;
+}
+.note-graph canvas:active {
+  cursor: grabbing;
+}
+.note-graph canvas:focus-visible {
+  outline: 1px solid var(--fill);
+  outline-offset: -1px;
+}
+.note-graph output {
+  position: absolute;
+  left: 14px;
+  bottom: 10px;
+  pointer-events: none;
+  font-size: 12px;
+  color: var(--dim);
+  max-width: calc(100% - 28px);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.note-graph .graph-tools,
+.note-graph .graph-scope,
+.note-graph label,
+.note-graph button {
+  display: flex;
+  align-items: center;
+}
+.note-graph .graph-tools {
+  gap: 8px;
+  padding: 10px 12px 0;
+  min-width: 0;
+}
+.note-graph .graph-scope {
+  background: var(--input);
+  border-radius: 6px;
+  padding: 2px;
+}
+.note-graph button,
+.note-graph input {
+  font: inherit;
+  font-size: 12px;
+  background: transparent;
+  color: var(--dim);
+  border: 0;
+  border-radius: 4px;
+  padding: 0 8px;
+  height: 24px;
+  min-width: 0;
+}
+.note-graph button {
+  cursor: pointer;
+  justify-content: center;
+}
+.note-graph button[aria-pressed='true'] {
+  color: var(--strong);
+  background: var(--hover);
+}
+.note-graph button:hover:enabled {
+  color: var(--strong);
+  background: var(--hover);
+}
+.note-graph button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+.note-graph label {
+  margin-left: auto;
+  min-width: 0;
+  width: 162px;
+  height: 28px;
+  border: 1px solid var(--line);
+  color: var(--dim);
+  padding-left: 7px;
+  border-radius: 5px;
+}
+.note-graph input {
+  color: var(--ink);
+  width: 100%;
+  padding-left: 5px;
+  outline: none;
+}
+.note-graph input::placeholder {
+  color: var(--dim);
+}
+.note-graph label:focus-within,
+.note-graph button:focus-visible {
+  outline: 1px solid var(--accent);
+}
+.note-graph svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.note-graph .graph-tools > button {
+  width: 26px;
+  padding: 0;
+  flex: none;
+}

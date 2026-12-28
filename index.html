@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Stratanote</title>
+  </head>
+  <body>
+    <main id="app">
+      <nav id="rail"></nav>
+      <aside id="side">
+        <header id="tools"></header>
+        <div id="actions"></div>
+        <input id="query" type="search" placeholder="Search notes…" hidden />
+        <div id="tree"></div>
+        <footer id="vault"></footer>
+      </aside>
+      <div id="sideGrip" class="grip"></div>
+      <section id="center">
+        <header id="tabs"></header>
+        <div id="bar"></div>
+        <div id="notice" hidden role="alert"></div>
+        <div id="pages">
+          <div id="paper">
+            <div id="title"></div>
+            <div id="cm"></div>
+          </div>
+          <div id="empty"></div>
+          <div id="splitGrip" class="grip"></div>
+          <div id="graph"></div>
+        </div>
+        <footer id="status"><span id="backup"></span><span id="sync"></span><span id="saved"></span><span id="count"></span></footer>
+      </section>
+      <aside id="back" hidden>
+        <header id="backTitle"></header>
+        <div id="refs"></div>
+      </aside>
+    </main>
+    <dialog id="modal"></dialog>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

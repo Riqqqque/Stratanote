@@ -1,0 +1,21 @@
+services:
+  shared-notes:
+    build: .
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      STRATANOTE_CONTAINER: "1"
+      STRATANOTE_DATA: /data
+      STRATANOTE_OWNER: "${STRATANOTE_OWNER:-Owner}"
+      STRATANOTE_ORIGIN: "${STRATANOTE_ORIGIN:-http://127.0.0.1:4386}"
+      STRATANOTE_AGENT_EDITS: "${STRATANOTE_AGENT_EDITS:-0}"
+    ports:
+      - "127.0.0.1:4386:4386"
+    volumes:
+      - type: bind
+        source: "${STRATANOTE_DATA:?Set STRATANOTE_DATA to your private data directory}"
+        target: /data
+        bind:
+          create_host_path: false

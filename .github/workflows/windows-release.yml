@@ -1,0 +1,120 @@
+name: Windows release candidate
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    # A maintainer can sign locally without exposing the release key to Actions.
+    if: vars.STRATANOTE_CI_SIGNING == 'enabled'
+    runs-on: windows-2025
+    environment: windows-release
+    timeout-minutes: 60
+    env:
+      STRATANOTE_UPDATE_REPO: ${{ github.repository }}
+      STRATANOTE_UPDATE_KEY: ${{ vars.STRATANOTE_UPDATE_KEY }}
+      CARGO_BUILD_JOBS: '2'
+      RAYON_NUM_THREADS: '2'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Require a stable tag matching every version
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $lock = Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          $tauri = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          if ($version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$' -or $env:GITHUB_REF_NAME -cne "v$version" -or
+              $lock.version -ne $version -or $lock.packages[''].version -ne $version -or $tauri.version -ne $version) {
+            throw 'Tag and project versions must agree'
+          }
+          foreach ($part in $version.Split('.')) {
+            if ([int]$part -gt 65535) { throw 'Windows version component exceeds 16 bits' }
+          }
+          foreach ($manifest in 'native/Cargo.toml','src-tauri/Cargo.toml') {
+            $cargo = cargo metadata --locked --no-deps --format-version 1 --manifest-path $manifest | ConvertFrom-Json
+            if ($LASTEXITCODE -or $cargo.packages[0].version -ne $version) { throw "Check the version in $manifest" }
+          }
+          if ([string]::IsNullOrWhiteSpace($env:STRATANOTE_UPDATE_KEY)) { throw 'Missing public update key' }
+      - run: npm ci
+      - run: npm test
+      - run: node --test --test-concurrency=1 "sharing/*.test.mjs" "backup/*.test.mjs"
+      - run: node scripts/native.mjs
+      - run: cargo test --release --locked --manifest-path native/Cargo.toml -- --test-threads=1
+      - name: Check archive interoperability and the native Windows UI
+        run: |
+          cargo test --release --locked --manifest-path native/Cargo.toml -- --ignored --exact archive::tests::legacy_round_trip --test-threads=1
+          if ($LASTEXITCODE) { throw 'Backup compatibility check failed' }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/native-desktop.ps1
+          if ($LASTEXITCODE) { throw 'Desktop regression tests failed' }
+      - name: Check native executable and resources, build current-user installer
+        run: |
+          $stage = (Resolve-Path 'native/target/stage').Path
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $exe = Get-Item "$stage/Stratanote.exe"
+          if ($exe.VersionInfo.ProductVersion -cne $version -or $exe.VersionInfo.ProductName -cne 'Stratanote') {
+            throw 'Unexpected executable metadata'
+          }
+          foreach ($resource in 'fonts/Inter.ttf','licenses/Inter.txt','licenses/ThirdParty.txt','sharing/mcp.mjs') {
+            if ((Get-Item "$stage/$resource").Length -le 0) { throw "Missing or empty runtime file $resource" }
+          }
+          if ((Get-FileHash "$stage/Stratanote.exe").Hash -ne (Get-FileHash 'native/target/release/Stratanote.exe').Hash) {
+            throw 'Staged executable does not match the release build'
+          }
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+          if (!(Test-Path $nsis -PathType Leaf)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE) { throw 'Could not install NSIS on the runner' }
+          }
+          & $nsis "/DVERSION=$version" "/DST=$stage" native/installer.nsi
+          if ($LASTEXITCODE) { throw 'Could not package Stratanote' }
+          $setup = Get-Item "native/target/release/Stratanote-$version-x64-setup.exe"
+          if ($setup.VersionInfo.ProductVersion -cne $version) { throw 'Unexpected setup version' }
+      - name: Sign the complete installer with its exact stable version
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY -or !$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) { throw 'Missing protected signing key or password' }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          .\node_modules\.bin\tauri.cmd signer sign --app-version $version "native/target/release/Stratanote-$version-x64-setup.exe"
+      - name: Verify signature, signed version and package integrity
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $file = "Stratanote-$version-x64-setup.exe"
+          Copy-Item -LiteralPath "native/target/release/$file" -Destination $file
+          Copy-Item -LiteralPath "native/target/release/$file.sig" -Destination "$file.sig"
+          $manifest = @{
+            version = $version
+            pub_date = [DateTime]::UtcNow.ToString('o')
+            platforms = @{ 'windows-x86_64' = @{
+              url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$file"
+              signature = (Get-Content "$file.sig" -Raw).Trim()
+            } }
+          }
+          $manifest | ConvertTo-Json -Depth 8 | Set-Content latest.json -Encoding utf8NoBOM
+          $env:STRATANOTE_PACKAGE = (Resolve-Path $file).Path
+          $env:STRATANOTE_MANIFEST = (Resolve-Path latest.json).Path
+          $result = cargo test --release --locked --manifest-path native/Cargo.toml --bin Stratanote -- --ignored --exact updates::tests::verify_release_package
+          $result | Write-Output
+          if ($LASTEXITCODE -or !($result -match 'test result: ok\. 1 passed')) { throw 'Signature verification failed or was skipped' }
+          "$( (Get-FileHash $file -Algorithm SHA256).Hash )  $file" | Set-Content SHA256SUMS.txt -Encoding ascii
+      - name: Create draft for manual review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $file = "Stratanote-$version-x64-setup.exe"
+          gh release create $env:GITHUB_REF_NAME --draft --verify-tag --title "Stratanote $version" --generate-notes $file "$file.sig" latest.json SHA256SUMS.txt

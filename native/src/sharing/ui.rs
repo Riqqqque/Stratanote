@@ -1,0 +1,855 @@
+use super::{
+    model::{Draft, Note, Result, Session, Snapshot},
+    transport::{self, invitation, key, origin, parse, Failure},
+    Lane, Worker,
+};
+use crate::{
+    backups::timestamp,
+    panel::{Event, Fields, Item::*, Page},
+    storage::valid_note_name,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+pub(super) enum Screen {
+    Home,
+    Other,
+    Preview {
+        endpoint: String,
+        code: String,
+        role: String,
+    },
+    Grant {
+        agent: bool,
+        scope: Vec<(String, u64)>,
+    },
+    Review {
+        path: String,
+        draft: Draft,
+        remote: Option<Note>,
+    },
+    History(String, Vec<Note>),
+    Restore {
+        path: String,
+        revision: u64,
+        version: Note,
+        deleted: bool,
+    },
+    Revoke(String),
+    Disconnect,
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    inviter: String,
+    paths: Vec<String>,
+    expires: u64,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct Member {
+    id: String,
+    name: String,
+    kind: String,
+    role: String,
+    paths: Vec<String>,
+    expires: Option<u64>,
+}
+
+fn required(fields: &Fields, key: &str, label: &str) -> Result<String> {
+    fields
+        .get(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("Enter {label}."))
+}
+
+fn checked(fields: &Fields, key: &str) -> bool {
+    fields.get(key).is_some_and(|v| v == "1")
+}
+
+fn back() -> crate::panel::Item {
+    Button("home".into(), "Back".into())
+}
+
+fn access(role: &str) -> &'static str {
+    if role == "edit" {
+        "Can edit"
+    } else {
+        "Read only"
+    }
+}
+
+fn details(note: &Note) -> String {
+    format!(
+        "Revision {} · {} ({} {}) · {}",
+        note.rev,
+        note.author,
+        note.kind,
+        note.author_id.chars().take(6).collect::<String>(),
+        timestamp(note.at)
+    )
+}
+
+const CHANGED: &str = "This note changed again. Go back and review the latest version.";
+
+impl Worker {
+    fn page(&mut self, screen: Screen, page: Page) {
+        if self.open {
+            self.screen = screen;
+            self.emit(Event::Show(page));
+        }
+    }
+
+    pub(super) fn hide(&mut self) {
+        if self.open {
+            self.open = false;
+            self.screen = Screen::Home;
+            self.emit(Event::Hide);
+        }
+    }
+
+    pub(super) fn home(&mut self) {
+        let Some(s) = &self.session else {
+            self.join_page(String::new());
+            return;
+        };
+        let snapshot = s.snapshot();
+        let mut items = vec![Text(format!(
+            "{} · {} · {}",
+            s.endpoint,
+            snapshot.name,
+            access(&snapshot.role)
+        ))];
+        if self.active {
+            items.push(Label(self.status.clone()));
+            for (path, draft) in &s.drafts {
+                match snapshot.note(path) {
+                    None => items.push(Danger(
+                        format!("review:{path}"),
+                        format!("Recover draft of {path}"),
+                    )),
+                    Some(n) if !draft.ready(n) => {
+                        items.push(Danger(format!("review:{path}"), format!("Resolve {path}")))
+                    }
+                    _ => {}
+                }
+            }
+            if snapshot.kind == "owner" {
+                items.push(Primary("invite".into(), "Invite a friend".into()));
+                items.push(Button("add".into(), "New shared note".into()));
+                if snapshot.cursor.is_some() {
+                    items.push(Button("trash".into(), "Deleted notes".into()));
+                }
+            }
+            items.extend([
+                Button("agent".into(), "Connect MCP agent".into()),
+                Button("members".into(), "Manage access".into()),
+                Button("history".into(), "Revision history".into()),
+                Button("sync".into(), "Sync now".into()),
+                Button(
+                    "pause".into(),
+                    "Pause sync and return to local vault".into(),
+                ),
+            ]);
+        } else {
+            if !s.cache.paused {
+                items.push(Text(self.status.clone()));
+            }
+            if s.cache.first_sync {
+                items.push(Text(
+                    "Invitation accepted. Your key is saved on this device.".into(),
+                ));
+            }
+            items.push(Primary(
+                "resume".into(),
+                if s.cache.first_sync {
+                    "Retry first sync"
+                } else {
+                    "Resume shared notes"
+                }
+                .into(),
+            ));
+        }
+        if s.drafts.is_empty() {
+            items.push(Button("disconnect".into(), "Disconnect".into()));
+        } else {
+            items.push(Text(
+                "Resolve or sync pending drafts before removing this workspace.".into(),
+            ));
+        }
+        self.page(Screen::Home, Page::new("Shared notes", items));
+    }
+
+    fn join_page(&mut self, link: String) {
+        let scanned = !link.is_empty();
+        let mut items = vec![
+            Input("link".into(), "Invitation link".into(), link, false),
+            Button("scan".into(), "Scan QR image".into()),
+            Button("clipboard".into(), "Paste QR image".into()),
+        ];
+        if scanned {
+            items.push(Text(
+                "Review the scanned server address before continuing.".into(),
+            ));
+        }
+        items.extend([
+            Primary("preview".into(), "Review invitation".into()),
+            Button("owner".into(), "Connect as owner".into()),
+        ]);
+        self.page(Screen::Other, Page::new("Join shared notes", items));
+    }
+
+    fn preview(&mut self, link: &str) -> Result<()> {
+        let (endpoint, code) = invitation(link)?;
+        let server = endpoint.clone();
+        let body = json!({"code":code});
+        let client = self.client.clone();
+        self.spawn(
+            Lane::Action,
+            move || transport::request(client, &server, None, "preview", body),
+            move |w, value| {
+                let p: Preview = parse(value)?;
+                if !matches!(p.role.as_str(), "read" | "edit") || p.paths.is_empty() || p.paths.iter().any(|p| !valid_note_name(p)) {
+                    return Err("Invalid invitation scope.".into());
+                }
+                let page = Page::new(
+                    format!("Invitation from {}", p.inviter),
+                    vec![
+                        Text(endpoint.clone()),
+                        Label(format!("{} · {} notes", access(&p.role), p.paths.len())),
+                        Code(p.paths.join("\n")),
+                        Text(format!("Expires {}", timestamp(p.expires))),
+                        Input("name".into(), "Your display name".into(), String::new(), false),
+                        Text("Shared notes are cached on this device. Your local vault stays separate.".into()),
+                        Primary("join".into(), "Join shared notes".into()),
+                        back(),
+                    ],
+                );
+                w.page(
+                    Screen::Preview {
+                        endpoint,
+                        code,
+                        role: p.role,
+                    },
+                    page,
+                );
+                Ok(())
+            },
+        )
+    }
+
+    fn join(&mut self, name: String) -> Result<()> {
+        let Screen::Preview {
+            endpoint,
+            code,
+            role,
+        } = &self.screen
+        else {
+            return Err("Review the invitation first.".into());
+        };
+        let body = json!({"code":code,"name":name});
+        let (endpoint, role) = (endpoint.clone(), role.clone());
+        let (client, server) = (self.client.clone(), endpoint.clone());
+        self.spawn(
+            Lane::Action,
+            move || transport::request(client, &server, None, "join", body),
+            move |w, value| {
+                let token = key(value["token"].as_str().unwrap_or_default())?;
+                // Save a consumed invitation immediately, before fetching any notes.
+                let snapshot = Snapshot {
+                    id: parse(value["id"].clone())?,
+                    name,
+                    role,
+                    kind: "friend".into(),
+                    notes: Vec::new(),
+                    allow_agent_edits: false,
+                    cursor: None,
+                };
+                w.connect(Session::new(endpoint, token, snapshot, true)?)
+            },
+        )?;
+        self.joining = true;
+        Ok(())
+    }
+
+    fn owner(&mut self, values: &Fields) -> Result<()> {
+        let endpoint = origin(&required(values, "endpoint", "your server address")?)?;
+        let token = key(&required(values, "token", "the owner key")?)?;
+        let (client, server, auth) = (self.client.clone(), endpoint.clone(), token.clone());
+        self.spawn(
+            Lane::Action,
+            move || transport::request(client, &server, Some(&auth), "snapshot", json!({})),
+            move |w, value| {
+                let snapshot: Snapshot = parse(value)?;
+                if snapshot.kind != "owner" {
+                    return Err("This key does not belong to an owner.".into());
+                }
+                w.connect(Session::new(endpoint, token, snapshot, false)?)
+            },
+        )
+    }
+
+    fn grant_page(&mut self, agent: bool, values: Option<&Fields>) -> Result<()> {
+        let snapshot = self.current()?.snapshot();
+        if !agent && snapshot.kind != "owner" {
+            return Err("Only the owner can invite friends.".into());
+        }
+        let scope = match (&self.screen, values) {
+            (Screen::Grant { scope, .. }, Some(_)) => scope.clone(),
+            _ => snapshot
+                .notes
+                .iter()
+                .map(|n| (n.path.clone(), n.rev))
+                .collect(),
+        };
+        if scope.is_empty() {
+            return Err("There are no shared notes to select.".into());
+        }
+        let all = values.is_some_and(|v| (0..scope.len()).any(|i| !checked(v, &format!("n{i}"))));
+        let value = |k: &str, default: &str| {
+            values
+                .and_then(|v| v.get(k))
+                .cloned()
+                .unwrap_or_else(|| default.into())
+        };
+        let mut items = if agent {
+            vec![Input(
+                "name".into(),
+                "Agent name".into(),
+                value("name", ""),
+                false,
+            )]
+        } else {
+            vec![
+                Text("The invitation can be used once.".into()),
+                Input(
+                    "ttl".into(),
+                    "Expires after 1 to 168 hours".into(),
+                    value("ttl", "1"),
+                    false,
+                ),
+            ]
+        };
+        if snapshot.can_edit() && (!agent || snapshot.allow_agent_edits) {
+            items.push(Check(
+                "edit".into(),
+                "Allow edits".into(),
+                values.is_some_and(|v| checked(v, "edit")),
+            ));
+        }
+        items.push(Text(
+            "Read only by default. Includes the selected notes and future revisions.".into(),
+        ));
+        items.push(Button(
+            "all".into(),
+            if all { "Clear selection" } else { "Select all" }.into(),
+        ));
+        items.extend(
+            scope
+                .iter()
+                .enumerate()
+                .map(|(i, (path, _))| Check(format!("n{i}"), path.clone(), all)),
+        );
+        items.push(Primary(
+            "grant".into(),
+            if agent {
+                "Create agent configuration"
+            } else {
+                "Create invitation"
+            }
+            .into(),
+        ));
+        items.push(back());
+        let title = if agent {
+            "Connect MCP agent"
+        } else {
+            "Invite a friend"
+        };
+        self.page(Screen::Grant { agent, scope }, Page::new(title, items));
+        Ok(())
+    }
+
+    fn grant(&mut self, values: &Fields) -> Result<()> {
+        let Screen::Grant { agent, scope } = &self.screen else {
+            return Err("Choose notes first.".into());
+        };
+        let s = self.current()?;
+        let mut paths = Vec::new();
+        let mut revisions = serde_json::Map::new();
+        for (i, (path, rev)) in scope.iter().enumerate() {
+            if !checked(values, &format!("n{i}")) {
+                continue;
+            }
+            if s.drafts.contains_key(path) || s.snapshot().note(path).map(|n| n.rev) != Some(*rev) {
+                return Err(
+                    "The selection changed. Sync and review the current notes before sharing."
+                        .into(),
+                );
+            }
+            paths.push(path);
+            revisions.insert(path.clone(), json!(rev));
+        }
+        if paths.is_empty() {
+            return Err("Select at least one note.".into());
+        }
+        let edit = checked(values, "edit");
+        if edit && (!s.snapshot().can_edit() || (*agent && !s.snapshot().allow_agent_edits)) {
+            return Err("Edit access is unavailable.".into());
+        }
+        let mut body =
+            json!({"paths":paths,"revisions":revisions,"role":if edit {"edit"} else {"read"}});
+        if *agent {
+            body["name"] = required(values, "name", "an agent name")?.into();
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let bridge = exe
+                .parent()
+                .ok_or("Cannot find application folder.")?
+                .join("sharing")
+                .join("mcp.mjs");
+            if !bridge.is_file() {
+                return Err("The sharing/mcp.mjs bridge is missing beside Stratanote.".into());
+            }
+            let endpoint = s.endpoint.clone();
+            self.call(Lane::Action, "grant", body, move |w, value| {
+                let token = key(value["token"].as_str().unwrap_or_default())?;
+                let config = json!({"mcpServers":{"stratanote":{
+                    "command":"node","args":[bridge],"env":{
+                        "STRATANOTE_ENDPOINT":endpoint,"STRATANOTE_AGENT_TOKEN":token
+                    }
+                }}});
+                w.page(
+                    Screen::Other,
+                    Page::new(
+                        "Private MCP configuration",
+                        vec![
+                            Text("Requires Node 24. Copy this entry into your MCP client.".into()),
+                            Text("Keep the token private. Revoke it under Manage access when finished.".into()),
+                            Code(serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?),
+                            back(),
+                        ],
+                    ),
+                );
+                Ok(())
+            })
+        } else {
+            let hours = required(values, "ttl", "an expiry in hours")?
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=168).contains(n))
+                .ok_or("Enter 1 to 168 hours.")?;
+            body["ttl"] = json!(hours * 3600);
+            self.call(Lane::Action, "invite", body, |w, value| {
+                let link: String = parse(value["link"].clone())?;
+                invitation(&link)?;
+                w.page(
+                    Screen::Other,
+                    Page::new(
+                        "Invitation link",
+                        vec![
+                            Text(
+                                "Send this single-use link only to the intended recipient.".into(),
+                            ),
+                            Code(link.clone()),
+                            Qr(link),
+                            back(),
+                        ],
+                    ),
+                );
+                Ok(())
+            })
+        }
+    }
+
+    fn members(&mut self) -> Result<()> {
+        self.call(Lane::Action, "members", json!({}), |w, mut value| {
+            let members: Vec<Member> = parse(value["members"].take())?;
+            let mut items = vec![back()];
+            if members.is_empty() {
+                items.push(Text("No active grants or invitations.".into()));
+            }
+            for m in members {
+                let short: String = m.id.chars().take(6).collect();
+                items.push(Label(format!(
+                    "{} · {} {} · {}",
+                    m.name,
+                    m.kind,
+                    short,
+                    access(&m.role)
+                )));
+                if let Some(expires) = m.expires {
+                    items.push(Text(format!("Expires {}", timestamp(expires))));
+                }
+                items.push(Code(m.paths.join("\n")));
+                items.push(Danger(
+                    format!("revoke:{}:{} · {} {}", m.id, m.name, m.kind, short),
+                    format!("Revoke access for {}", m.name),
+                ));
+            }
+            w.page(Screen::Other, Page::new("Manage access", items));
+            Ok(())
+        })
+    }
+
+    fn history(&mut self, path: String, deleted: Option<u64>) -> Result<()> {
+        self.call(
+            Lane::Action,
+            "history",
+            json!({"path":path}),
+            move |w, mut value| {
+                let mut versions: Vec<Note> = parse(value["versions"].take())?;
+                if versions.is_empty() || versions.iter().any(|n| n.path != path) {
+                    return Err("No earlier revision available.".into());
+                }
+                if let Some(rev) = deleted {
+                    let previous = versions.pop().ok_or("Missing revision.")?;
+                    w.revision(path, rev, previous, true)?;
+                } else {
+                    let mut items = vec![Button("history".into(), "Back".into())];
+                    items.extend(
+                        versions
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .map(|(i, n)| Button(format!("revision:{i}"), details(n))),
+                    );
+                    w.page(
+                        Screen::History(path.clone(), versions),
+                        Page::new(path, items),
+                    );
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn revision(
+        &mut self,
+        path: String,
+        revision: u64,
+        version: Note,
+        deleted: bool,
+    ) -> Result<()> {
+        let mut items = vec![Label(details(&version)), Code(version.text.clone())];
+        if deleted {
+            items.push(Text(
+                "Restoring creates a private revision. Old permissions and invitations stay removed.".into(),
+            ));
+            items.push(Primary("restore".into(), "Restore note".into()));
+            items.push(Button("trash".into(), "Back".into()));
+        } else {
+            if self.current()?.snapshot().can_edit() && version.rev < revision {
+                items.push(Primary("restore".into(), "Restore this revision".into()));
+            }
+            items.push(Button(format!("versions:{path}"), "Back".into()));
+        }
+        let page = Page::new(path.clone(), items);
+        self.page(
+            Screen::Restore {
+                path,
+                revision,
+                version,
+                deleted,
+            },
+            page,
+        );
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        let Screen::Restore {
+            path,
+            revision,
+            version,
+            deleted,
+        } = &self.screen
+        else {
+            return Err(CHANGED.into());
+        };
+        let s = self.current()?;
+        if s.drafts.contains_key(path) {
+            return Err("Sync or resolve your local changes first.".into());
+        }
+        if *deleted {
+            let body = json!({"ownerId":s.snapshot().id,"changes":[{"path":path,"rev":revision,"text":version.text}]});
+            self.call(Lane::Action, "reconcile", body, Self::changed)
+        } else {
+            let body = json!({"path":path,"rev":revision,"targetRev":version.rev});
+            self.call(Lane::Action, "undo", body, Self::changed)
+        }
+    }
+
+    fn changed(&mut self, _: Value) -> Result<()> {
+        self.schedule(0);
+        self.home();
+        Ok(())
+    }
+
+    fn trash(&mut self) -> Result<()> {
+        self.call(Lane::Action, "vault", json!({}), |w, value| {
+            if value["id"].as_str() != Some(w.current()?.snapshot().id.as_str()) {
+                return Err("Shared identity changed.".into());
+            }
+            let mut items = vec![back()];
+            for note in value["notes"].as_array().ok_or("Invalid deleted notes.")? {
+                if note.get("text") != Some(&Value::Null) {
+                    continue;
+                }
+                let path = note["path"].as_str().ok_or("Missing deleted note path.")?;
+                let rev = note["rev"]
+                    .as_u64()
+                    .ok_or("Missing deleted note revision.")?;
+                if valid_note_name(path) {
+                    items.push(Button(format!("deleted:{rev}:{path}"), path.into()));
+                }
+            }
+            if items.len() == 1 {
+                items.push(Text("No deleted notes.".into()));
+            }
+            w.page(Screen::Other, Page::new("Deleted notes", items));
+            Ok(())
+        })
+    }
+
+    fn review(&mut self, path: String) -> Result<()> {
+        let s = self.current()?;
+        let draft = s.drafts.get(&path).ok_or(CHANGED)?.clone();
+        let remote = s.snapshot().note(&path).cloned();
+        let page = if let Some(n) = &remote {
+            Page::new(
+                format!("Resolve {path}"),
+                vec![
+                    Label(details(n)),
+                    Code(n.text.clone()),
+                    Area(
+                        "merge".into(),
+                        "Your draft · edit to merge both versions".into(),
+                        draft.text.clone(),
+                    ),
+                    Primary("merge".into(), "Save merged version".into()),
+                    Danger(
+                        "discard".into(),
+                        "Discard draft and use server version".into(),
+                    ),
+                    back(),
+                ],
+            )
+        } else {
+            Page::new(
+                format!("Draft of {path}"),
+                vec![
+                    Text("This shared note was removed. Copy your offline draft before discarding it.".into()),
+                    Code(draft.text.clone()),
+                    Danger("discard".into(), "Discard offline draft".into()),
+                    back(),
+                ],
+            )
+        };
+        self.page(
+            Screen::Review {
+                path,
+                draft,
+                remote,
+            },
+            page,
+        );
+        Ok(())
+    }
+
+    fn resolve(&mut self, text: Option<String>) -> Result<()> {
+        let Screen::Review {
+            path,
+            draft,
+            remote,
+        } = &self.screen
+        else {
+            return Err(CHANGED.into());
+        };
+        let s = self.session.as_mut().ok_or(CHANGED)?;
+        if s.drafts.get(path) != Some(draft) || s.snapshot().note(path) != remote.as_ref() {
+            return Err(CHANGED.into());
+        }
+        if let Some(text) = text {
+            let n = remote.as_ref().ok_or(CHANGED)?;
+            s.drafts.insert(
+                path.clone(),
+                Draft {
+                    rev: n.rev,
+                    base: n.text.clone(),
+                    text,
+                },
+            );
+        } else {
+            s.drafts.remove(path);
+        }
+        if let Err(error) = self.store.save_drafts(s) {
+            s.drafts.insert(path.clone(), draft.clone());
+            return Err(error);
+        }
+        self.announce();
+        self.schedule(0);
+        self.home();
+        Ok(())
+    }
+
+    pub(super) fn action(&mut self, id: &str, values: Fields) -> Result<()> {
+        let (action, arg) = id.split_once(':').unwrap_or((id, ""));
+        let invalid = "Reopen sharing to review current permissions.";
+        match action {
+            "home" => self.home(),
+            "owner" if self.session.is_none() => self.page(
+                Screen::Other,
+                Page::new(
+                    "Connect as owner",
+                    vec![
+                        Text("Connect only to your own private server. Your local vault stays separate.".into()),
+                        Input("endpoint".into(), "Server address".into(), String::new(), false),
+                        Input("token".into(), "Owner key from owner.key".into(), String::new(), true),
+                        Primary("connect".into(), "Open shared workspace".into()),
+                        back(),
+                    ],
+                ),
+            ),
+            "connect" if self.session.is_none() => self.owner(&values)?,
+            "scan" | "clipboard" if self.session.is_none() => {
+                let clipboard = action == "clipboard";
+                self.spawn(
+                    Lane::Action,
+                    move || {
+                        let link = if clipboard {
+                            transport::clipboard().map(Some)
+                        } else {
+                            transport::scan()
+                        };
+                        link.map(|result| json!(result)).map_err(Failure::invalid)
+                    },
+                    |w, value| {
+                        if let Some(link) = value.as_str() {
+                            w.join_page(link.into());
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            "preview" if self.session.is_none() => self.preview(&required(&values, "link", "an invitation link")?)?,
+            "join" if self.session.is_none() => self.join(required(&values, "name", "your display name")?)?,
+            "resume" => {
+                self.session.as_mut().ok_or(invalid)?.cache.paused = false;
+                self.commit()?;
+                self.schedule(0);
+                self.hide();
+            }
+            "disconnect" => self.page(
+                Screen::Disconnect,
+                Page::new(
+                    "Disconnect from shared notes?",
+                    vec![
+                        Text("This removes the cache and sign-in key from this device.".into()),
+                        Text("Friends will need a new invitation. Agent access continues until revoked.".into()),
+                        Danger("leave".into(), "Remove from this device".into()),
+                        back(),
+                    ],
+                ),
+            ),
+            "leave" if matches!(self.screen, Screen::Disconnect) => self.leave(false)?,
+            _ if !self.active => return Err(invalid.into()),
+            "pause" => {
+                self.session.as_mut().ok_or(invalid)?.cache.paused = true;
+                self.commit()?;
+                self.reset();
+            }
+            "sync" => {
+                self.status("Synchronizing…");
+                self.schedule(0);
+            }
+            "review" => self.review(arg.into())?,
+            "discard" => self.resolve(None)?,
+            "merge" => self.resolve(Some(values.get("merge").ok_or("Missing merged text.")?.clone()))?,
+            "invite" | "agent" => self.grant_page(action == "agent", None)?,
+            "all" => {
+                let Screen::Grant { agent, .. } = &self.screen else {
+                    return Err(invalid.into());
+                };
+                self.grant_page(*agent, Some(&values))?;
+            }
+            "grant" => self.grant(&values)?,
+            "members" => self.members()?,
+            "revoke" => {
+                let (id, identity) = arg.split_once(':').ok_or(invalid)?;
+                self.page(
+                    Screen::Revoke(id.into()),
+                    Page::new(
+                        "Revoke access?",
+                        vec![
+                            Label(identity.into()),
+                            Text("Access will end immediately, including dependent agent grants.".into()),
+                            Danger("confirm".into(), "Revoke access".into()),
+                            Button("members".into(), "Back".into()),
+                        ],
+                    ),
+                );
+            }
+            "confirm" => {
+                let Screen::Revoke(id) = &self.screen else {
+                    return Err(invalid.into());
+                };
+                self.call(Lane::Action, "revoke", json!({"id":id}), |w, _| w.members())?;
+            }
+            "add" => self.page(
+                Screen::Other,
+                Page::new(
+                    "New shared note",
+                    vec![
+                        Input("path".into(), "Shared note path".into(), String::new(), false),
+                        Area("text".into(), "Markdown".into(), String::new()),
+                        Primary("create".into(), "Create on server".into()),
+                        back(),
+                    ],
+                ),
+            ),
+            "create" => {
+                let mut path = required(&values, "path", "a shared note path")?;
+                if !path.to_ascii_lowercase().ends_with(".md") {
+                    path.push_str(".md");
+                }
+                if !valid_note_name(&path) {
+                    return Err("Enter a relative Markdown path.".into());
+                }
+                let text = values.get("text").ok_or("Missing Markdown text.")?;
+                self.call(Lane::Action, "add", json!({"path":path,"text":text}), Self::changed)?;
+            }
+            "history" => {
+                let mut items = vec![back()];
+                items.extend(
+                    self.current()?
+                        .snapshot()
+                        .notes
+                        .iter()
+                        .map(|n| Button(format!("versions:{}", n.path), format!("{} · {}", n.path, details(n)))),
+                );
+                if items.len() == 1 {
+                    items.push(Text("No shared notes.".into()));
+                }
+                self.page(Screen::Other, Page::new("Revision history", items));
+            }
+            "versions" => self.history(arg.into(), None)?,
+            "revision" => {
+                let Screen::History(path, versions) = &self.screen else {
+                    return Err(CHANGED.into());
+                };
+                let i = arg.parse::<usize>().map_err(|_| CHANGED)?;
+                let n = versions.get(i).ok_or(CHANGED)?;
+                self.revision(path.clone(), versions.last().ok_or(CHANGED)?.rev, n.clone(), false)?;
+            }
+            "trash" => self.trash()?,
+            "deleted" => {
+                let (rev, path) = arg.split_once(':').ok_or(CHANGED)?;
+                self.history(path.into(), Some(rev.parse().map_err(|_| CHANGED)?))?;
+            }
+            "restore" => self.restore()?,
+            _ => return Err(invalid.into()),
+        }
+        Ok(())
+    }
+}

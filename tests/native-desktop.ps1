@@ -1,0 +1,291 @@
+# Black-box tests for the native Windows app. No global keys, focus or clipboard.
+# The caller owns cleanup of the exact scratch path printed below.
+param([string]$Binary = 'native/target/stage/Stratanote.exe')
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+if (![IO.Path]::IsPathRooted($Binary)) { $Binary = Join-Path $root $Binary }
+$exe = (Resolve-Path -LiteralPath $Binary).Path
+$output = Join-Path $root 'artifacts'
+if (!(Test-Path -LiteralPath $output)) { New-Item -ItemType Directory -Path $output | Out-Null }
+for ($dir = (Get-Item -LiteralPath $output); $dir; $dir = $dir.Parent) {
+    if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link at $dir" }
+}
+$scratch = Join-Path $output ('native-desktop-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $scratch | Out-Null
+Write-Output "Scratch $scratch"
+
+if (!('StratanoteNativeTest' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class StratanoteNativeTest {
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr SendMessageTimeoutW(IntPtr window, uint msg, IntPtr wp, IntPtr lp,
+        uint flags, uint timeout, out IntPtr result);
+    public static void Send(IntPtr window, int pid, uint msg, int wp, int lp) {
+        uint owner;
+        IntPtr result;
+        if (GetWindowThreadProcessId(window, out owner) == 0 || owner != pid)
+            throw new Exception("Test window no longer belongs to this process.");
+        if (SendMessageTimeoutW(window, msg, (IntPtr)wp, (IntPtr)lp, 3, 3000, out result) == IntPtr.Zero)
+            throw new Exception("Native message failed or timed out: " + Marshal.GetLastWin32Error());
+    }
+}
+'@
+}
+
+function Send-NoteKey([int]$Code, [switch]$Ctrl, [switch]$Shift) {
+    $flags = 1
+    if ($Ctrl) { $flags = $flags -bor 0x10000000 }
+    if ($Shift) { $flags = $flags -bor 0x20000000 }
+    [StratanoteNativeTest]::Send($window, $app.Id, 0x100, $Code, $flags)
+}
+function Send-NoteText([string]$Text) {
+    foreach ($unit in $Text.ToCharArray()) {
+        [StratanoteNativeTest]::Send($window, $app.Id, 0x102, [int]$unit, 1)
+    }
+}
+function Send-NoteClick([int]$X, [int]$Y) {
+    $prior = [StratanoteNativeTest]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    try {
+        $scale = [StratanoteNativeTest]::GetDpiForWindow($window) / 96.0
+        $point = [int][Math]::Round($X * $scale) -bor ([int][Math]::Round($Y * $scale) -shl 16)
+        [StratanoteNativeTest]::Send($window, $app.Id, 0x201, 1, $point)
+        [StratanoteNativeTest]::Send($window, $app.Id, 0x202, 0, $point)
+    } finally {
+        [void][StratanoteNativeTest]::SetThreadDpiAwarenessContext($prior)
+    }
+}
+function Select-TestNote([string]$Name) {
+    Send-NoteKey 79 -Ctrl
+    Send-NoteText $Name
+    Send-NoteKey 13
+}
+function Wait-NoteState([string]$Step, [scriptblock]$Condition, [int]$Limit = 3500) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $app.Refresh()
+        if ($app.HasExited) { throw "Unexpected exit $($app.ExitCode) at $Step" }
+        try { if (& $Condition) { return } }
+        catch [IO.IOException] { } # Retry while the file is being replaced.
+        Start-Sleep -Milliseconds 20
+    } while ($clock.ElapsedMilliseconds -lt $Limit)
+    throw "Timed out at $Step ($($app.MainWindowTitle))"
+}
+function Assert-Note([string]$Step, [string]$Path, [string]$Expected) {
+    Wait-NoteState $Step { [IO.File]::Exists($Path) -and [IO.File]::ReadAllText($Path) -ceq $Expected }
+    Write-Output "PASS $Step"
+}
+function Invoke-TestWindow([scriptblock]$Actions) {
+    $start = [Diagnostics.ProcessStartInfo]::new($exe)
+    $start.WorkingDirectory = Split-Path -Parent $exe
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.WindowStyle = 'Hidden'
+    foreach ($key in 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA') { $start.EnvironmentVariables[$key] = $profileDir }
+    $start.EnvironmentVariables['STRATANOTE_TEST_VAULT'] = $vault
+    $start.EnvironmentVariables['STRATANOTE_SCENE'] = 'test'
+    $app = [Diagnostics.Process]::Start($start)
+    try {
+        $app.PriorityClass = 'BelowNormal'
+        Wait-NoteState 'offscreen startup' { $app.MainWindowTitle -like 'Stratanote ready*' } 12000
+        $window = $app.MainWindowHandle
+        & $Actions
+        if (!$app.HasExited) {
+            if (!$app.CloseMainWindow() -or !$app.WaitForExit(3000)) { throw 'Normal close failed' }
+            if ($app.ExitCode -ne 0) { throw "Exit code $($app.ExitCode)" }
+        }
+    } finally {
+        if (!$app.HasExited) { $app.Kill(); $app.WaitForExit(3000) | Out-Null }
+        $app.Dispose()
+    }
+}
+function Invoke-NoteCase([string]$Name, [scriptblock]$Actions) {
+    $vault = Join-Path $scratch $Name
+    $profileDir = Join-Path $scratch "$Name-profile"
+    New-Item -ItemType Directory -Path $vault, $profileDir | Out-Null
+    $homeNote = Join-Path $vault 'Field notes.md'
+    $target = Join-Path $vault 'Target.md'
+    [IO.File]::WriteAllText($homeNote, 'First line')
+    [IO.File]::WriteAllText($target, 'Disposable target')
+    try { & $Actions }
+    catch {
+        $failures.Add("$Name - $($_.Exception.Message)")
+        Write-Output "FAIL $Name - $($_.Exception.Message)"
+    }
+}
+
+$failures = [Collections.Generic.List[string]]::new()
+Invoke-NoteCase 'edit' {
+    $text = 'A note with [[Target]]'
+    Invoke-TestWindow {
+        Send-NoteKey 65 -Ctrl
+        Send-NoteText 'X'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'replace selection' $homeNote 'X'
+        Send-NoteKey 90 -Ctrl
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'undo' $homeNote 'First line'
+        Send-NoteKey 65 -Ctrl
+        Send-NoteText $text
+        Assert-Note 'typing autosave' $homeNote $text
+    }
+    Invoke-TestWindow {
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText '!'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'reopen and append' $homeNote ($text + '!')
+        Send-NoteKey 78 -Ctrl
+        Send-NoteText 'New test note'
+        Send-NoteKey 13
+        Send-NoteText 'Created here'
+        Assert-Note 'create and edit' (Join-Path $vault 'New test note.md') 'Created here'
+    }
+}
+Invoke-NoteCase 'move' {
+    $moved = Join-Path $vault 'Folder/Moved.md'
+    Invoke-TestWindow {
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' [[Target#Route|visit]]'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'link saved' $homeNote 'First line [[Target#Route|visit]]'
+        Select-TestNote 'Target'
+        Send-NoteKey 113
+        Send-NoteText 'Folder/Moved'
+        Send-NoteKey 13
+        Assert-Note 'switcher and rename' $moved 'Disposable target'
+        Assert-Note 'link rewrite' $homeNote 'First line [[Folder/Moved#Route|visit]]'
+        if ([IO.File]::Exists($target)) { throw 'Old title remains on disk' }
+        Send-NoteKey 46 -Ctrl
+        Send-NoteKey 13
+        $trash = Join-Path $vault '.stratanote/trash'
+        Wait-NoteState 'delete' { ![IO.File]::Exists($moved) -and [IO.Directory]::Exists($trash) }
+        $label = Get-ChildItem -LiteralPath $trash -File -Filter '*.txt' |
+            Where-Object { [IO.File]::ReadAllText($_.FullName) -ceq 'Folder/Moved.md' } |
+            Select-Object -First 1
+        if (!$label) { throw 'Missing deletion metadata' }
+        Assert-Note 'recoverable delete' ([IO.Path]::ChangeExtension($label.FullName, '.md')) 'Disposable target'
+    }
+}
+Invoke-NoteCase 'restore' {
+    Invoke-TestWindow {
+        Send-NoteKey 46 -Ctrl
+        Send-NoteKey 13
+        Wait-NoteState 'delete first note' { ![IO.File]::Exists($homeNote) }
+        Start-Sleep -Milliseconds 80
+        Send-NoteClick 247 799 # Trash in the fixed 1360 x 820 test scene.
+        Send-NoteKey 13
+        Assert-Note 'restore from trash' $homeNote 'First line'
+    }
+}
+Invoke-NoteCase 'crash' {
+    Invoke-TestWindow {
+        Send-NoteKey 65 -Ctrl
+        Send-NoteText 'Draft'
+        Start-Sleep -Milliseconds 150
+        $app.Kill()
+        if (!$app.WaitForExit(3000)) { throw 'Process did not terminate' }
+        if ([IO.File]::ReadAllText($homeNote) -cne 'First line') { throw 'Autosave already ran before termination' }
+        Write-Output 'PASS terminated before disk autosave'
+    }
+    Invoke-TestWindow {
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'restart recovers pre-debounce draft' $homeNote 'Draft'
+    }
+}
+Invoke-NoteCase 'conflict' {
+    Invoke-TestWindow {
+        Send-NoteKey 65 -Ctrl
+        Send-NoteText 'Local draft'
+        [IO.File]::WriteAllText($homeNote, 'External edit')
+        Send-NoteKey 83 -Ctrl
+        Send-NoteKey 13 # Keep drafts as copies.
+        Wait-NoteState 'keep local draft as a copy' {
+            Get-ChildItem -LiteralPath $vault -File -Filter 'Field notes (recovered *).md' |
+                Where-Object { [IO.File]::ReadAllText($_.FullName) -ceq 'Local draft' }
+        }
+        Write-Output 'PASS local draft recovered separately'
+        Assert-Note 'external version preserved' $homeNote 'External edit'
+    }
+}
+Invoke-NoteCase 'navigation' {
+    Invoke-TestWindow {
+        Send-NoteKey 71 -Ctrl
+        Send-NoteKey 69 -Ctrl
+        Send-NoteText 'hidden'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'full graph cannot edit a hidden note' $homeNote 'First line'
+        Send-NoteKey 71 -Ctrl
+        Send-NoteKey 70 -Ctrl -Shift
+        Send-NoteText 'disposable'
+        Send-NoteKey 13
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' selected'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'full-text selection' $target 'Disposable target selected'
+        Select-TestNote 'Field'
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' [[Targ'
+        Start-Sleep -Milliseconds 100
+        Send-NoteKey 9
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'complete wiki link' $homeNote 'First line [[Target]]'
+        Send-NoteKey 71 -Ctrl -Shift
+        Send-NoteKey 69 -Ctrl
+        Send-NoteKey 35 -Ctrl
+        $suffix = ' abcde' * 75
+        Send-NoteText $suffix
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'rapid source edits with split graph' $homeNote ('First line [[Target]]' + $suffix)
+        Send-NoteKey 188 -Ctrl
+        Send-NoteKey 40
+        Send-NoteKey 27
+    }
+    $prefs = Join-Path $profileDir 'StratanoteTestConfig/desktop.json'
+    if (([IO.File]::ReadAllText($prefs) | ConvertFrom-Json).theme -ne 1) {throw 'Charcoal was not saved'}
+    Write-Output 'PASS theme persistence'
+}
+Invoke-NoteCase 'external' {
+    Invoke-TestWindow {
+        [IO.File]::WriteAllText($homeNote,'Outside')
+        Send-NoteKey 116
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' inside'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'external reload before editing' $homeNote 'Outside inside'
+        Send-NoteKey 65 -Ctrl
+        Send-NoteText '[[Unwritten]]'
+        Send-NoteKey 37
+        Send-NoteKey 37
+        Send-NoteKey 37
+        Send-NoteKey 13 -Ctrl
+        Send-NoteText 'Followed'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'create unresolved link' (Join-Path $vault 'Unwritten.md') 'Followed'
+    }
+}
+Invoke-NoteCase 'indexing' {
+    $large = Join-Path $vault 'Group'
+    [void][IO.Directory]::CreateDirectory($large)
+    for ($i = 1; $i -le 2050; $i++) { [IO.File]::WriteAllText((Join-Path $large "Item $i.md"), "Body $i") }
+    Invoke-TestWindow {
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' now'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'early save during large-folder startup' $homeNote 'First line now'
+        Select-TestNote 'Group/Item 2038'
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' changed'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'open arbitrary catalog note and save' (Join-Path $large 'Item 2038.md') 'Body 2038 changed'
+        Start-Sleep -Milliseconds 950
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' again'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'retain edit across scan' (Join-Path $large 'Item 2038.md') 'Body 2038 changed again'
+    }
+}
+if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }

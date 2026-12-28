@@ -1,0 +1,17 @@
+node_modules/
+dist/
+src-tauri/target/
+native/target/
+src-tauri/gen/
+artifacts/
+
+# Local configuration, signing material and private exports
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+*.dpapi
+*.key.pub
+*.sig
