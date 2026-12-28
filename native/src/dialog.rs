@@ -736,10 +736,12 @@ impl Dialog {
                 t.ink,
             );
         }
-        if self.close.contains(mx, my) {
-            c.round(self.close, 6., t.hover);
+        let over_close = self.close.contains(mx, my);
+        let close = c.button(self.close, over_close);
+        if over_close {
+            c.round(close, 6., t.hover);
         }
-        let (cx, cy) = (self.close.x + 16., self.close.y + 16.);
+        let (cx, cy) = (close.x + close.w * 0.5, close.y + close.h * 0.5);
         c.line(cx - 4., cy - 4., cx + 4., cy + 4., t.ink, 1.5);
         c.line(cx + 4., cy - 4., cx - 4., cy + 4., t.ink, 1.5);
         for (n, line) in alerts.into_iter().take(3).enumerate() {
@@ -790,12 +792,21 @@ impl Dialog {
                     _ => {}
                 }
             }
-            let left = r.x;
-            let cw = r.w;
             self.hits[i].rect = r;
-            let hot = !self.busy && r.contains(mx, my) && (fixed || self.clip.contains(mx, my));
+            let hot = !self.busy
+                && self.menu.is_none()
+                && r.contains(mx, my)
+                && (fixed || self.clip.contains(mx, my));
             let focused = self.focus == Some(i);
             let item = &self.page.items[i];
+            let r = match item {
+                Item::Button(..) | Item::Primary(..) | Item::Danger(..) | Item::Select(..) => {
+                    c.button(r, hot)
+                }
+                _ => r,
+            };
+            let left = r.x;
+            let cw = r.w;
             match item {
                 Item::Input(_, label, ..) | Item::Area(_, label, ..) | Item::Code(label) => {
                     if lead > 0. {
@@ -818,9 +829,7 @@ impl Dialog {
                     c.round(r, 6., t.input);
                     c.border(r, 6., if hot { t.accent } else { t.line }, 1.);
                     if let Some((_, choice)) = options.get(*idx) {
-                        c.clip(Rect::new(left + 10., r.y, cw - 34., r.h));
-                        c.text(left + 12., r.y + 9., choice, 13., 400, t.ink);
-                        c.pop();
+                        c.centered(r.inset(23., 0.), choice, 13., 400, t.ink);
                     }
                     let x = left + cw - 13.;
                     c.line(x - 4., r.y + 16., x, r.y + 20., t.ink, 1.4);
@@ -842,12 +851,9 @@ impl Dialog {
                         if path.is_some() { t.ink } else { t.dim },
                     );
                     c.pop();
-                    c.round(
-                        Rect::new(left, r.y + 45., 110., 29.),
-                        6.,
-                        if hot { t.selected } else { t.hover },
-                    );
-                    c.text(left + 7., r.y + 50., "Choose folder", 14., 400, t.ink);
+                    let choose = c.button(Rect::new(left, r.y + 45., 115., 29.), hot);
+                    c.round(choose, 6., if hot { t.selected } else { t.hover });
+                    c.centered(choose, "Choose folder", 14., 400, t.ink);
                 }
                 Item::Qr(_) => {
                     if let Some(code) = self.codes.get(&i) {
@@ -930,19 +936,15 @@ impl Dialog {
                     if hot && (primary || matches!(item, Item::Danger(..))) {
                         c.border(r, 6., t.accent, 1.);
                     }
-                    c.clip(Rect::new(left + 8., row_y, cw - 16., row_h));
+                    let label = r.inset(8., 0.);
                     if lines.is_empty() {
-                        c.text(left + 12., row_y + 8., s, 14., 400, fg);
+                        c.centered(label, s, 14., 400, fg);
                     }
+                    let y = label.y + (label.h - LINE * lines.len() as f32) * 0.5;
                     for (n, line) in lines.into_iter().enumerate() {
-                        let pos = if primary {
-                            left + (cw - c.measure(&s[line.clone()], 14., 400)) * 0.5
-                        } else {
-                            left + 12.
-                        };
-                        c.text(pos, row_y + 8. + n as f32 * LINE, &s[line], 14., 400, fg);
+                        let bounds = Rect::new(label.x, y + n as f32 * LINE, label.w, LINE);
+                        c.centered(bounds, s[line].trim_end(), 14., 400, fg);
                     }
-                    c.pop();
                 }
             }
             if self.keyboard && focused {
@@ -987,20 +989,13 @@ impl Dialog {
                 c.clip(self.popup);
                 for (n, (_, name)) in options.iter().enumerate() {
                     let row = Rect::new(field.x + 2., y + n as f32 * 34. + 1., field.w - 4., 32.);
-                    if n == selected || row.contains(mx, my) {
-                        c.round(
-                            row,
-                            4.,
-                            if row.contains(mx, my) {
-                                t.hover
-                            } else {
-                                t.selected
-                            },
-                        );
+                    let hot = row.contains(mx, my);
+                    let row = c.button(row, hot);
+                    if n == selected || hot {
+                        c.round(row, 4., if hot { t.hover } else { t.selected });
                     }
-                    c.text(
-                        row.x + 10.,
-                        row.y + 7.,
+                    c.centered(
+                        row.inset(8., 0.),
                         name,
                         13.,
                         400,
@@ -1145,14 +1140,12 @@ impl Dialog {
         }
         if code {
             let copy = hit.copy_rect();
-            if copy.contains(mx, my) {
-                c.round(
-                    Rect::new(copy.x + 1., copy.y + 5., COPY - 10., 26.),
-                    5.,
-                    t.hover,
-                );
+            let hot = !self.busy && self.menu.is_none() && copy.contains(mx, my);
+            let visual = c.button(Rect::new(copy.x + 1., copy.y + 5., COPY - 10., 26.), hot);
+            if hot {
+                c.round(visual, 5., t.hover);
             }
-            c.text(copy.x + 8., copy.y + 10., "Copy", 13., 500, t.accent);
+            c.centered(visual, "Copy", 13., 500, t.accent);
         }
         self.first_line.insert(i, first);
         self.hits[i] = hit;

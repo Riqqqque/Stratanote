@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 pub(super) enum Screen {
     Home,
+    Publish(String),
     Other,
     Preview {
         endpoint: String,
@@ -291,7 +292,115 @@ impl Worker {
         )
     }
 
+    // Fetch the revision that actually contains this saved edit. Never fall back
+    // to sharing an older remote revision or a similarly named note.
+    fn invite_synced(&mut self, path: String, text: String) -> Result<()> {
+        let s = self.current()?;
+        if !s.drafts.is_empty() || self.active {
+            return Err("Finish pending shared edits and return to your vault first.".into());
+        }
+        let (client, server, auth) = (self.client.clone(), s.endpoint.clone(), s.token.clone());
+        let target = path.clone();
+        self.page(
+            Screen::Other,
+            Page::new(
+                "Share this note",
+                vec![Text("Checking the saved revision…".into()), back()],
+            ),
+        );
+        self.spawn(
+            Lane::Action,
+            move || {
+                for delay in [0, 180, 400, 750, 1200] {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    let response = transport::request(
+                        client.clone(),
+                        &server,
+                        Some(&auth),
+                        "snapshot",
+                        json!({}),
+                    )?;
+                    let snap: Snapshot = parse(response.clone()).map_err(Failure::invalid)?;
+                    if snap.note(&target).is_some_and(|n| n.text == text) {
+                        return Ok(response);
+                    }
+                }
+                Err(Failure::invalid(
+                    "This revision hasn’t synced yet. Check Vault sync, then choose Share again.",
+                ))
+            },
+            move |w, response| {
+                let snap: Snapshot = parse(response)?;
+                snap.validate()?;
+                if !w.current()?.snapshot().same_identity(&snap) {
+                    return Err("Server identity changed.".into());
+                }
+                if w.open {
+                    w.session
+                        .as_mut()
+                        .ok_or("Connect as owner first.")?
+                        .reconcile(snap);
+                    w.commit()?;
+                    w.invite_note(&path)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub(super) fn create_on_server(
+        &mut self,
+        path: String,
+        text: String,
+        invite: bool,
+    ) -> Result<()> {
+        if self.current()?.snapshot().kind != "owner" || !valid_note_name(&path) {
+            return Err("Choose a valid Markdown name in your own workspace.".into());
+        }
+        if self.created.is_some() {
+            return Err("Please wait for the previous note.".into());
+        }
+        self.call(
+            Lane::Action,
+            "add",
+            json!({"path":path,"text":text}),
+            move |w, mut value| {
+                let added: Note = parse(value["note"].take())?;
+                if added.path != path || added.rev != 1 || added.text != text {
+                    return Err("The server returned a different note. Check shared notes.".into());
+                }
+                if let Some(s) = w.session.as_mut() {
+                    s.cache.paused = false;
+                }
+                w.created = Some((path, invite));
+                w.schedule(0);
+                w.commit()?;
+                if !invite {
+                    w.hide();
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub(super) fn invite_note(&mut self, path: &str) -> Result<()> {
+        let s = self.current()?;
+        if s.snapshot().kind != "owner" || s.snapshot().note(path).is_none() {
+            return Err("Choose one of your own shared notes.".into());
+        }
+        self.grant_form(false, None, Some(path))
+    }
+
     fn grant_page(&mut self, agent: bool, values: Option<&Fields>) -> Result<()> {
+        self.grant_form(agent, values, None)
+    }
+
+    fn grant_form(
+        &mut self,
+        agent: bool,
+        values: Option<&Fields>,
+        single: Option<&str>,
+    ) -> Result<()> {
         let snapshot = self.current()?.snapshot();
         if !agent && snapshot.kind != "owner" {
             return Err("Only the owner can invite friends.".into());
@@ -301,13 +410,15 @@ impl Worker {
             _ => snapshot
                 .notes
                 .iter()
+                .filter(|n| single.is_none_or(|path| path == n.path))
                 .map(|n| (n.path.clone(), n.rev))
                 .collect(),
         };
         if scope.is_empty() {
             return Err("There are no shared notes to select.".into());
         }
-        let all = values.is_some_and(|v| (0..scope.len()).any(|i| !checked(v, &format!("n{i}"))));
+        let all = single.is_some()
+            || values.is_some_and(|v| (0..scope.len()).any(|i| !checked(v, &format!("n{i}"))));
         let value = |k: &str, default: &str| {
             values
                 .and_then(|v| v.get(k))
@@ -342,10 +453,12 @@ impl Worker {
         items.push(Text(
             "Read only by default. Includes the selected notes and future revisions.".into(),
         ));
-        items.push(Button(
-            "all".into(),
-            if all { "Clear selection" } else { "Select all" }.into(),
-        ));
+        if single.is_none() {
+            items.push(Button(
+                "all".into(),
+                if all { "Clear selection" } else { "Select all" }.into(),
+            ));
+        }
         items.extend(
             scope
                 .iter()
@@ -698,6 +811,38 @@ impl Worker {
         let invalid = "Reopen sharing to review current permissions.";
         match action {
             "home" => self.home(),
+            "publish_local" => {
+                let Some(s)=&self.session else {
+                    self.page(Screen::Other,Page::new("Share this note",vec![
+                        Text("Connect to your server, then choose Share on a local note to copy it there.".into()),
+                        Primary("owner".into(),"Connect as owner".into()),back()
+                    ]));
+                    return Ok(());
+                };
+                if s.snapshot().kind!="owner"{return Err("Only the server owner can add notes.".into())}
+                let path=required(&values,"path","a note")?;
+                let text=values.get("text").ok_or("No note open.")?.clone();
+                if let Some(owner)=values.get("owner"){
+                    if owner != &s.snapshot().id || values.get("endpoint")!=Some(&s.endpoint) {
+                        return Err("Your vault and sharing workspace use different servers or accounts.".into());
+                    }
+                    return self.invite_synced(path,text);
+                }
+                let name=path.rsplit('/').next().unwrap_or(&path);
+                let items=vec![
+                    Text(format!("Copy this note and its photos to {}. The local original stays separate. Continue editing the shared copy with friends.",s.endpoint)),
+                    Input("path".into(),"Shared note name".into(),name.into(),false),
+                    Primary("publish".into(),"Copy and invite".into()),back()
+                ];
+                self.page(Screen::Publish(text),Page::new("Share this note",items));
+            }
+            "publish" => {
+                let Screen::Publish(text)=&self.screen else{return Err(invalid.into())};
+                let mut path=required(&values,"path","a note name")?;
+                if !path.to_ascii_lowercase().ends_with(".md"){path.push_str(".md")}
+                self.create_on_server(path,text.clone(),true)?;
+            }
+            "quick_invite" if self.active => self.invite_note(&required(&values,"path","a note")?)?,
             "owner" if self.session.is_none() => self.page(
                 Screen::Other,
                 Page::new(
@@ -753,6 +898,7 @@ impl Worker {
                 ),
             ),
             "leave" if matches!(self.screen, Screen::Disconnect) => self.leave(false)?,
+            "grant" if matches!(self.screen, Screen::Grant {agent:false,..}) => self.grant(&values)?,
             _ if !self.active => return Err(invalid.into()),
             "pause" => {
                 self.session.as_mut().ok_or(invalid)?.cache.paused = true;
@@ -817,7 +963,7 @@ impl Worker {
                     return Err("Enter a relative Markdown path.".into());
                 }
                 let text = values.get("text").ok_or("Missing Markdown text.")?;
-                self.call(Lane::Action, "add", json!({"path":path,"text":text}), Self::changed)?;
+                self.create_on_server(path,text.clone(),false)?;
             }
             "history" => {
                 let mut items = vec![back()];

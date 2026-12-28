@@ -4,9 +4,20 @@ A Windows Markdown workspace. Your notes stay in an ordinary folder as UTF-8 .md
 
 ## Start
 
-[Download Stratanote for Windows x64](https://github.com/Riqqqque/Stratanote/releases/latest) and run the setup EXE. To check for a newer release, open **Settings ? Check for updates**. To install verified updates when you close the app, enable **Automatically update when I quit**. Both the first install and the upgrade from an unconfigured local preview require running setup once.
+[Download Stratanote for Windows x64](https://github.com/Riqqqque/Stratanote/releases/latest) and run the setup EXE. To check for a newer release, open **Settings → Check for updates**. To install verified updates when you close the app, enable **Automatically update when I quit**. Both the first install and the upgrade from an unconfigured local preview require running setup once.
 
-Run `Stratanote.exe` on Windows 11 x64. The desktop uses Rust, Win32, Direct2D and DirectWrite. If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). It runs without a browser runtime or Node. Extract the entire portable ZIP and keep the fonts, sharing and licenses folders beside the executable. The Windows setup package installs for the current user. Pick **Open folder** or **Open example vault**. The example lives in its own local app data folder and never populates a personal vault. The last folder reopens on startup.
+Run `Stratanote.exe` on Windows 11 x64. The desktop uses Rust, Win32, Direct2D and DirectWrite. If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). It runs without a browser runtime or Node. Extract the entire portable ZIP and keep the fonts, sharing and licenses folders beside the executable. The Windows setup package installs for the current user. Click **New note** and start typing. The first note goes into a new Stratanote folder in Documents. If that name is taken, the app picks a fresh numbered folder. You can also choose **Open folder** or **Open example vault**. The example lives in its own local app data folder and never populates a personal vault. The last folder reopens on startup.
+
+## Connect notes and add photos
+
+- In a note, click **Link** or press **Ctrl+K**. Search by name or path. Select text first to use it as the label. In a local notebook you can also type a new name and choose **Create and link**.
+- Open **Graph view** with **Ctrl+G**. Choose **Link notes**, then click the starting dot and the destination dot, or drag from one to the other. This adds a real wiki link at the end of the first note. Open that note and use **Ctrl+Z** to undo the edit. **Esc** cancels linking.
+- Choose **New note** in the graph or double-click empty space to start writing beside the graph. The label button switches between automatic, more labels and focused labels.
+- Click **Photo** or paste a screenshot with **Ctrl+V**. Import PNG, JPEG, WebP or BMP files up to 24 MiB. Stratanote keeps the original untouched and adds a copy up to 960 pixels on its longest side and 512 KiB. Camera metadata is stripped. Large photos may lose detail.
+
+Local notebooks store imported copies under `Attachments`. Keep that folder when moving or backing up the notebook. Markdown-only backups and folder sync skip separate files. Photos inserted after connecting sync or while editing shared notes are embedded in Markdown so they travel with the note. Sharing a separate local copy includes its imported photos after confirmation. If connecting an existing local folder, reinsert earlier photos after connecting to make them available on other devices. Use version 0.1.3 or later to preview photos. Source mode shows embedded image data as a single selectable item.
+
+Choose **Share** on a note to invite a friend. For a connected vault, the app checks the saved server revision first. For a separate local folder, you can copy just the current note to a server you own. Your friend only gets the selected notes. Check **Allow edits** to let them write. Share the one-use invitation privately. See [Shared notes](sharing/README.md) for setup and access controls.
 
 The insertion caret blinks for five cycles, then stays visible until you type, click or refocus the window. Once the graph settles and local saves finish, the workspace waits for input. Connected sync, sharing, indexing and update checks can still do background work.
 
@@ -14,9 +25,12 @@ Use the gear or Ctrl+, for Midnight (default dark), Charcoal or Paper. The bundl
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+N | Create a note. Enter a path such as Research/Map to create folders. |
+| Ctrl+N | Open a blank note and type immediately. Use F2 to name it later. |
+| Ctrl+Shift+N | Enter a name or a path such as Research/Map before creating a local note. |
 | Ctrl+O | Find a note by name or path. Use arrows and Enter. |
 | Ctrl+Shift+F | Search filenames and full text for all entered words. |
+| Ctrl+K | Link a note or create a linked note. |
+| Ctrl+Shift+I | Add a photo. |
 | Ctrl+E | Toggle Markdown source and live formatting. |
 | Ctrl+B, Ctrl+I | Bold, italic |
 | Ctrl+Z, Ctrl+Y | Undo, redo |

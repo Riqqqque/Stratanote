@@ -55,6 +55,50 @@ async function fixture(t, options = {}) {
   return { owner, rpc, joinFriend, invite, server };
 }
 
+test("invitations retain the public prefix and keep the code in the fragment", async (t) => {
+  for (const suffix of ["/stratanote", "/stratanote/"]) {
+    const { owner, rpc } = await fixture(t, {
+      origin: "https://NOTES.example.test:443" + suffix,
+    });
+    const { link } = await rpc(owner, "invite", {
+      paths: [path],
+      role: "read",
+    });
+    assert.match(
+      link,
+      /^https:\/\/notes\.example\.test\/stratanote\/#invite=[A-Za-z0-9_-]{43}$/,
+    );
+    const code = new URL(link).hash.slice("#invite=".length);
+    const preview = await rpc(null, "preview", { code });
+    assert.deepEqual(preview.paths, [path]);
+  }
+});
+
+test("origins reject ambiguous prefixes without printing credentials", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "stratanote-origin-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  for (const origin of [
+    "https://user:private@notes.example.test/stratanote",
+    "https://@notes.example.test/stratanote",
+    "https://notes.example.test/stratanote/..",
+    "https://notes.example.test/stratanote/%2E%2e",
+    "https://notes.example.test/stratanote/api",
+    "https://notes.example.test//stratanote",
+    "https://notes.example.test/stratanote//",
+    "https://notes.example.test/Stratanote",
+    "https://notes.example.test/stratanote?private",
+    "https://notes.example.test/stratanote#private",
+    "https://notes.example.test\\stratanote",
+    "https://notes.example.test/\tstratanote",
+    "http://notes.example.test/stratanote",
+    "https://notes.example.test:private/stratanote",
+  ]) {
+    assert.throws(() => createService({ dir, origin }), {
+      message: "Use HTTPS or loopback HTTP with an optional /stratanote path",
+    });
+  }
+});
+
 test("owner reconciliation rejects stale, mixed or malformed batches atomically", async (t) => {
   const { owner, rpc, joinFriend } = await fixture(t);
   const before = await rpc(owner, "vault");

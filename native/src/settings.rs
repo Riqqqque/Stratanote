@@ -97,20 +97,22 @@ pub fn draw(
 
     let hover = |r: Rect| !expanded && r.contains(mx, my);
     let close = Rect::new(x + width - 44.0, y + 13.0, 31.0, 28.0);
+    let visual = c.button(close, hover(close));
     if hover(close) {
-        c.round(close, 6.0, t.hover);
+        c.round(visual, 6.0, t.hover);
     }
     paint(
         c,
         Icon::X,
-        Rect::new(close.x + 7.0, close.y + 5.5, 17.0, 17.0),
+        visual.inset((visual.w - 17.) * 0.5, (visual.h - 17.) * 0.5),
         if hover(close) { t.strong } else { t.dim },
     );
     hits.push((close, "close"));
 
     c.text(left, y + 69.5, "Color theme", 14.0, 400, t.ink);
-    let select = Rect::new(right - 127.0, y + 62.0, 127.0, 32.0);
-    c.round(select, 5.0, t.input);
+    let select = Rect::new(right - 146.0, y + 62.0, 146.0, 32.0);
+    let visual = c.button(select, hover(select));
+    c.round(visual, 5.0, t.input);
     let outline = if expanded {
         t.accent
     } else if hover(select) {
@@ -118,20 +120,18 @@ pub fn draw(
     } else {
         t.line
     };
-    c.border(select, 5.0, outline, 1.0);
+    c.border(visual, 5.0, outline, 1.0);
     let active = usize::from(t.id).min(OPTIONS.len() - 1);
-    c.text(
-        select.x + 10.0,
-        select.y + 8.0,
-        OPTIONS[active].1,
-        13.333,
-        400,
-        t.ink,
-    );
+    c.centered(visual.inset(22., 0.), OPTIONS[active].1, 13.333, 400, t.ink);
     paint(
         c,
         Icon::ChevronDown,
-        Rect::new(right - 17.0, select.y + 9.0, 14.0, 14.0),
+        Rect::new(
+            visual.x + visual.w - 20.0,
+            visual.y + (visual.h - 14.) * 0.5,
+            14.0,
+            14.0,
+        ),
         t.ink,
     );
     hits.push((select, "theme"));
@@ -148,21 +148,34 @@ pub fn draw(
         connection,
         ("backup", "Backups and export", Icon::FolderOpen),
     ];
-    for (i, (key, label, icon)) in actions.into_iter().enumerate() {
-        let row = Rect::new(left, y + 135.5 + 27.0 * i as f32, inner, 27.0);
-        let color = if hover(row) {
-            c.round(row, 6.0, t.hover);
+    let action = |row: Rect, icon: Icon, label: &str, enabled: bool| {
+        let hot = enabled && hover(row);
+        let visual = c.button(row, hot);
+        let color = if hot {
+            c.round(visual, 6.0, t.hover);
             t.strong
         } else {
             t.sub
         };
+        let label_width = c.measure(label, 14., 400).min(visual.w - 24.);
+        let start = visual.x + (visual.w - label_width - 24.) * 0.5;
         paint(
             c,
             icon,
-            Rect::new(left + 8.0, row.y + 5.0, 17.0, 17.0),
+            Rect::new(start, visual.y + (visual.h - 17.) * 0.5, 17.0, 17.0),
             color,
         );
-        c.text(left + 31.0, row.y + 5.0, label, 14.0, 400, color);
+        c.centered(
+            Rect::new(start + 24., visual.y, label_width, visual.h),
+            label,
+            14.,
+            400,
+            color,
+        );
+    };
+    for (i, (key, label, icon)) in actions.into_iter().enumerate() {
+        let row = Rect::new(left, y + 135.5 + 27.0 * i as f32, inner, 27.0);
+        action(row, icon, label, true);
         hits.push((row, key));
     }
 
@@ -175,7 +188,11 @@ pub fn draw(
         t.ink,
     );
     let toggle = Rect::new(left, y + 255.0, inner, 28.0);
-    let checkbox = Rect::new(left + 4.0, y + 263.0, 12.5, 12.5);
+    let check_area = c.button(
+        Rect::new(left, toggle.y, 20., toggle.h),
+        configured && hover(toggle),
+    );
+    let checkbox = check_area.inset((check_area.w - 12.5) * 0.5, (check_area.h - 12.5) * 0.5);
     if auto {
         c.round(checkbox, 2.0, t.fill);
         paint(c, Icon::Check, checkbox, 0xffffff);
@@ -229,19 +246,7 @@ pub fn draw(
         38.0 + c.measure(check_text, 14.0, 400),
         28.0,
     );
-    let color = if configured && hover(check) {
-        c.round(check, 6.0, t.hover);
-        t.strong
-    } else {
-        t.dim
-    };
-    paint(
-        c,
-        Icon::RefreshCw,
-        Rect::new(left + 7.0, check.y + 5.5, 17.0, 17.0),
-        color,
-    );
-    c.text(left + 31.0, check.y + 5.5, check_text, 14.0, 400, color);
+    action(check, Icon::RefreshCw, check_text, configured);
     if configured {
         hits.push((check, "check"));
     } else {
@@ -255,11 +260,12 @@ pub fn draw(
             24.0 + c.measure(label, 14.0, 400),
             28.0,
         );
-        c.round(install, 6.0, t.fill);
+        let visual = c.button(install, hover(install));
+        c.round(visual, 6.0, t.fill);
         if hover(install) {
-            c.border(install, 6.0, t.accent, 1.0);
+            c.border(visual, 6.0, t.accent, 1.0);
         }
-        c.text(install.x + 12.0, check.y + 5.5, label, 14.0, 400, 0xffffff);
+        c.centered(visual, label, 14., 400, 0xffffff);
         hits.push((install, "install"));
     }
 
@@ -276,22 +282,28 @@ pub fn draw(
                 menu.w - 8.0,
                 30.0,
             );
+            let visual = c.button(item, item.contains(mx, my));
             let color = if i == active {
-                c.round(item, 5.0, t.selected);
+                c.round(visual, 5.0, t.selected);
                 paint(
                     c,
                     Icon::Check,
-                    Rect::new(item.x + 5.0, item.y + 7.5, 15.0, 15.0),
+                    Rect::new(
+                        visual.x + 5.0,
+                        visual.y + (visual.h - 15.) * 0.5,
+                        15.0,
+                        15.0,
+                    ),
                     t.accent,
                 );
                 t.accent
             } else if item.contains(mx, my) {
-                c.round(item, 5.0, t.hover);
+                c.round(visual, 5.0, t.hover);
                 t.strong
             } else {
                 t.ink
             };
-            c.text(item.x + 25.0, item.y + 7.0, label, 13.333, 400, color);
+            c.centered(visual.inset(22., 0.), label, 13.333, 400, color);
             hits.push((item, key));
         }
     }

@@ -1,6 +1,7 @@
 //! Note graph in logical pixels. The window drives one simulation step per
 //! visible animation tick. A settled graph only repaints in response to input.
 use crate::draw::{Canvas, Rect, Theme};
+use crate::icons::{self, Icon};
 use std::collections::{HashMap, HashSet};
 
 // A link stores two indices, never two copies of a path. Keep vault order,
@@ -397,6 +398,32 @@ enum Tool {
     Filter,
     Clear,
     Fit,
+    New,
+    Link,
+    Labels,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GraphAction {
+    Open(String),
+    New,
+    Link(String, String),
+}
+
+#[derive(Default)]
+enum Linking {
+    #[default]
+    Off,
+    Source,
+    Destination(String),
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Labels {
+    #[default]
+    Auto,
+    More,
+    Focus,
 }
 
 #[derive(Default)]
@@ -405,24 +432,64 @@ struct Toolbar {
     local: Rect,
     filter: Rect,
     fit: Rect,
+    new: Rect,
+    link: Rect,
+    labels: Rect,
 }
 
 impl Toolbar {
     fn arrange(&mut self, r: Rect) -> Rect {
-        self.global = Rect::new(r.x + 14.0, r.y + 12.0, 52.0, 28.0);
-        self.local = Rect::new(r.x + 66.0, r.y + 12.0, 46.0, 28.0);
-        self.fit = Rect::new(r.x + r.w - 38.0, r.y + 12.0, 26.0, 28.0);
-        let narrow = r.w < 238.0;
-        let offset = if narrow { 36.0 } else { 0.0 };
-        let available = if narrow { r.w - 24.0 } else { r.w - 168.0 };
-        let w = available.clamp(0.0, 162.0);
-        let right = if narrow {
-            r.x + r.w - 12.0
+        *self = Self::default();
+        // At extreme split positions leave room for the graph itself. Do
+        // not draw partial controls or leave stale hit regions behind.
+        if r.w < 118. || r.h < 125. {
+            return r;
+        }
+        let left = r.x + 10.;
+        let right = r.x + r.w - 10.;
+        let y = r.y + 10.;
+        self.global = Rect::new(left, y, 52., 28.);
+        self.local = Rect::new(left + 52., y, 46., 28.);
+        let wide = r.w >= 500.;
+        let actions_y = if wide { y } else { y + 36. };
+        let actions_x = if wide { left + 110. } else { left };
+        let actions_w = if r.w >= 284. {
+            95.
+        } else if r.w >= 218. {
+            76.
         } else {
-            self.fit.x - 8.0
+            28.
         };
-        self.filter = Rect::new(right - w, r.y + 12.0 + offset, w, 28.0);
-        let h = 42.0 + offset;
+        self.new = Rect::new(actions_x, actions_y, actions_w, 28.);
+        self.link = Rect::new(actions_x + actions_w + 6., actions_y, actions_w, 28.);
+        self.labels = Rect::new(self.link.x + actions_w + 6., actions_y, 28., 28.);
+        let fit_top = r.w >= 156.;
+        self.fit = if fit_top {
+            Rect::new(right - 28., y, 28., 28.)
+        } else {
+            Rect::new(right - 28., y + 72., 28., 28.)
+        };
+        let filter_top = r.w >= 246.;
+        let field_right = if filter_top || !fit_top {
+            self.fit.x - 6.
+        } else {
+            right
+        };
+        let field_left = if wide {
+            self.labels.x + 36.
+        } else if filter_top {
+            left + 108.
+        } else {
+            left
+        };
+        let w = (field_right - field_left).min(162.);
+        self.filter = Rect::new(
+            field_right - w,
+            if filter_top { y } else { y + 72. },
+            w,
+            28.,
+        );
+        let h = self.filter.y.max(actions_y) + 34. - r.y;
         Rect::new(r.x, r.y + h, r.w, (r.h - h).max(0.0))
     }
 
@@ -433,6 +500,12 @@ impl Toolbar {
             Some(Tool::Local)
         } else if self.fit.contains(x, y) {
             Some(Tool::Fit)
+        } else if self.new.contains(x, y) {
+            Some(Tool::New)
+        } else if self.link.contains(x, y) {
+            Some(Tool::Link)
+        } else if self.labels.contains(x, y) {
+            Some(Tool::Labels)
         } else if self.filter.contains(x, y) {
             if clear && x >= self.filter.x + self.filter.w - 18.0 {
                 Some(Tool::Clear)
@@ -551,6 +624,12 @@ pub struct Graph {
     filter: Filter,
     tools: Toolbar,
     hot: Option<Tool>,
+    can_create: bool,
+    can_link: bool,
+    new_pressed: bool,
+    linking: Linking,
+    pointer: Option<(f32, f32)>,
+    labels: Labels,
     view: View,
     nodes: Vec<Node>,
     pairs: Vec<(usize, usize)>,
@@ -564,10 +643,26 @@ pub struct Graph {
 }
 
 impl Graph {
+    pub fn permissions(&mut self, can_create: bool, can_link: bool) {
+        self.can_create = can_create;
+        self.can_link = can_link;
+        if !can_link {
+            self.linking = Linking::Off;
+        }
+        if !can_create {
+            self.new_pressed = false;
+        }
+    }
+
     pub fn update(&mut self, next: Option<Topology>, active: &str) {
         let structure = next.is_some_and(|topology| {
             if topology == self.topology {
                 return false;
+            }
+            if let Linking::Destination(path) = &self.linking {
+                if !topology.paths.contains(path) {
+                    self.linking = Linking::Off;
+                }
             }
             self.topology = topology;
             true
@@ -722,18 +817,36 @@ impl Graph {
     fn tool(&self, x: f32, y: f32) -> Option<Tool> {
         self.tools
             .at(x, y, !self.filter.text.is_empty())
-            .filter(|t| *t != Tool::Local || !self.active.is_empty())
+            .filter(|t| match t {
+                Tool::Local => !self.active.is_empty(),
+                Tool::New => self.can_create,
+                Tool::Link => self.can_link,
+                _ => true,
+            })
     }
     pub fn cursor_hand(&self, x: f32, y: f32) -> bool {
         self.tool(x, y).is_some_and(|t| t != Tool::Filter) || self.hit(x, y).is_some()
     }
     pub fn hint(&self, x: f32, y: f32) -> Option<&'static str> {
-        match self.tool(x, y)? {
+        match self.tools.at(x, y, !self.filter.text.is_empty())? {
             Tool::Global => Some("Show all notes"),
             Tool::Local => Some("Show the active note and its direct connections"),
             Tool::Fit => Some("Fit graph · Home"),
             Tool::Clear => Some("Clear filter"),
             Tool::Filter => None,
+            Tool::New if self.can_create => Some("Create a note · Double-click empty space"),
+            Tool::New => Some("This workspace does not allow new notes"),
+            Tool::Link if !self.can_link && self.can_create && self.nodes.len() < 2 => {
+                Some("Create a second note to link them")
+            }
+            Tool::Link if !self.can_link => Some("Linking is unavailable in this workspace"),
+            Tool::Link if self.linking() => Some("Cancel linking · Esc"),
+            Tool::Link => Some("Click two notes or drag between them to add a link"),
+            Tool::Labels => Some(match self.labels {
+                Labels::Auto => "Labels: automatic · Click for more",
+                Labels::More => "Labels: more · Click for focus only",
+                Labels::Focus => "Labels: focus only · Click for automatic",
+            }),
         }
     }
 
@@ -749,6 +862,9 @@ impl Graph {
         self.filter.text[self.filter.range()].to_owned()
     }
     pub fn blur(&mut self) {
+        self.linking = Linking::Off;
+        self.new_pressed = false;
+        self.pointer = None;
         self.filter.focused = false;
         self.filter.selecting = false;
         self.drag = None;
@@ -756,14 +872,66 @@ impl Graph {
         self.hover = None;
         self.keyboard = false;
     }
-    pub fn down(&mut self, x: f32, y: f32) {
+    fn linking(&self) -> bool {
+        !matches!(self.linking, Linking::Off)
+    }
+
+    // After choosing a source by search, expose all possible destinations.
+    // After an edit both endpoints should be visible in the same view.
+    fn reveal_all(&mut self) {
+        if self.local || !self.filter.text.is_empty() {
+            self.local = false;
+            self.filter = Filter::default();
+            self.rebuild(true);
+        }
+    }
+
+    fn choose(&mut self, i: usize) -> Option<GraphAction> {
+        let path = &self.nodes[i].path;
+        match &self.linking {
+            Linking::Off => return Some(GraphAction::Open(path.clone())),
+            _ if !self.can_link || path.starts_with('?') => return None,
+            Linking::Source => {
+                self.linking = Linking::Destination(path.clone());
+                self.reveal_all();
+            }
+            Linking::Destination(from) if from == path => self.linking = Linking::Source,
+            Linking::Destination(from) => {
+                let action = GraphAction::Link(from.clone(), path.clone());
+                self.linking = Linking::Off;
+                self.reveal_all();
+                return Some(action);
+            }
+        }
+        None
+    }
+
+    pub fn press(&mut self, x: f32, y: f32, double: bool) {
         self.keyboard = false;
         self.filter.focused = false;
         self.filter.selecting = false;
         self.hot = self.tool(x, y);
         self.hover = self.hit(x, y);
         self.drag = None;
+        self.pointer = Some((x, y));
+        self.new_pressed = false;
         match self.hot {
+            Some(Tool::New) if !double => self.new_pressed = true,
+            Some(Tool::New) => {}
+            Some(Tool::Link) => {
+                self.linking = if self.linking() {
+                    Linking::Off
+                } else {
+                    Linking::Source
+                };
+            }
+            Some(Tool::Labels) => {
+                self.labels = match self.labels {
+                    Labels::Auto => Labels::More,
+                    Labels::More => Labels::Focus,
+                    Labels::Focus => Labels::Auto,
+                };
+            }
             Some(Tool::Global | Tool::Local) => {
                 self.local = self.hot == Some(Tool::Local);
                 self.rebuild(true);
@@ -783,6 +951,8 @@ impl Graph {
                 self.rebuild(true);
             }
             None if self.view.area.contains(x, y) => {
+                self.new_pressed =
+                    double && self.can_create && self.hover.is_none() && !self.linking();
                 self.drag = Some(Drag {
                     index: self.hover,
                     x,
@@ -795,18 +965,24 @@ impl Graph {
     }
 
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        self.pointer = Some((x, y));
         if self.filter.selecting {
             let next = self.filter.hit(x);
             let moved = next != self.filter.caret;
             self.filter.caret = next;
             return moved;
         }
+        let linking = self.linking();
         if let Some(d) = &mut self.drag {
             if !d.moved && (x - d.x).hypot(y - d.y) < 4.0 {
                 return false;
             }
-            self.view.fitting = false;
             d.moved = true;
+            if linking && d.index.is_some() {
+                self.hover = self.hit(x, y);
+                return true;
+            }
+            self.view.fitting = false;
             if let Some(i) = d.index {
                 let (px, py) = self.view.world(x, y);
                 self.layout.points[i] = Point {
@@ -826,20 +1002,49 @@ impl Graph {
         }
         let hot = self.tool(x, y);
         let hit = self.hit(x, y);
-        let changed = self.hot != hot || self.hover != hit;
+        let changed =
+            self.hot != hot || self.hover != hit || matches!(self.linking, Linking::Destination(_));
         self.hot = hot;
         self.hover = hit;
         changed
     }
 
-    pub fn up(&mut self, x: f32, y: f32) -> Option<String> {
+    pub fn up(&mut self, x: f32, y: f32) -> Option<GraphAction> {
         self.filter.selecting = false;
+        let new = std::mem::take(&mut self.new_pressed);
+        if new && self.can_create {
+            let clicked = self.drag.take().map_or_else(
+                || self.tool(x, y) == Some(Tool::New),
+                |d| !d.moved && (x - d.x).hypot(y - d.y) < 4. && self.view.area.contains(x, y),
+            );
+            if clicked {
+                self.linking = Linking::Off;
+                self.reveal_all();
+                self.view.fitting = true;
+                return Some(GraphAction::New);
+            }
+            return None;
+        }
         let d = self.drag.take()?;
         self.hover = self.hit(x, y);
         if d.moved || (x - d.x).hypot(y - d.y) >= 4.0 {
+            if self.can_link && self.linking() {
+                let from = &self.nodes[d.index?].path;
+                let to = &self.nodes[self.hover?].path;
+                if !from.starts_with('?')
+                    && !to.starts_with('?')
+                    && from != to
+                    && matches!(&self.linking, Linking::Source)
+                {
+                    self.linking = Linking::Destination(from.clone());
+                }
+                if matches!(&self.linking, Linking::Destination(_)) {
+                    return self.choose(self.hover?);
+                }
+            }
             return None;
         }
-        Some(self.nodes[d.index?].path.clone())
+        self.choose(d.index?)
     }
     pub fn wheel(&mut self, x: f32, y: f32, delta: f32) {
         if !self.view.area.contains(x, y) {
@@ -860,10 +1065,17 @@ impl Graph {
         self.filter.replace(&clean);
         self.rebuild(true);
     }
-    pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> Option<String> {
+    pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> Option<GraphAction> {
+        if vk == 0x1b && self.linking() {
+            self.linking = Linking::Off;
+            self.drag = None;
+            self.new_pressed = false;
+            self.hover = None;
+            return None;
+        }
         if self.filter.focused {
             match vk {
-                0x0d if self.nodes.len() == 1 => return Some(self.nodes[0].path.clone()),
+                0x0d if self.nodes.len() == 1 => return self.choose(0),
                 0x0d if !self.nodes.is_empty() => {
                     self.filter.focused = false;
                     self.keyboard = true;
@@ -913,7 +1125,7 @@ impl Graph {
                 self.hover = None;
                 return None;
             }
-            0x0d => return Some(self.nodes[self.hover?].path.clone()),
+            0x0d => return self.choose(self.hover?),
             0xdb | 0xdd if !self.nodes.is_empty() => {
                 let count = self.nodes.len();
                 let i = if vk == 0xdd {
@@ -939,29 +1151,108 @@ impl Graph {
 
     fn draw_tools(&mut self, c: &Canvas, t: Theme, focused: bool) {
         let g = self.tools.global;
+        if g.w == 0. {
+            return;
+        }
         c.round(Rect::new(g.x - 2.0, g.y - 2.0, 102.0, 32.0), 6.0, t.input);
         for (tool, r, s) in [
             (Tool::Global, g, "Global"),
             (Tool::Local, self.tools.local, "Local"),
         ] {
             let active = (tool == Tool::Local) == self.local || self.hot == Some(tool);
+            let r = c.button(r, self.hot == Some(tool));
             if active {
                 c.round(r, 4.0, t.hover);
             }
-            let width = c.measure(s, 12.0, 400);
-            c.text(
-                r.x + (r.w - width) * 0.5,
-                r.y + 6.5,
-                s,
-                12.0,
-                400,
-                if active { t.strong } else { t.dim },
-            );
+            c.centered(r, s, 12.0, 400, if active { t.strong } else { t.dim });
             if tool == Tool::Local && self.active.is_empty() {
                 c.overlay(r, t.input, 0.58);
             }
         }
-        let fit = self.tools.fit;
+        for (tool, bounds, symbol, caption, enabled, active) in [
+            (
+                Tool::New,
+                self.tools.new,
+                Icon::Plus,
+                "New note",
+                self.can_create,
+                false,
+            ),
+            (
+                Tool::Link,
+                self.tools.link,
+                if self.linking() { Icon::X } else { Icon::Link2 },
+                if self.linking() {
+                    "Cancel"
+                } else {
+                    "Link notes"
+                },
+                self.can_link,
+                self.linking(),
+            ),
+            (
+                Tool::Labels,
+                self.tools.labels,
+                Icon::FileText,
+                "",
+                true,
+                self.labels != Labels::Auto,
+            ),
+        ] {
+            let hot = self.hot == Some(tool) && enabled;
+            let r = c.button(bounds, hot);
+            if active || hot || tool != Tool::Labels {
+                c.round(
+                    r,
+                    5.,
+                    if active {
+                        t.selected
+                    } else if hot {
+                        t.hover
+                    } else {
+                        t.input
+                    },
+                );
+            }
+            if tool != Tool::Labels || active {
+                c.border(r, 5., if active { t.accent } else { t.line }, 1.);
+            }
+            let color = if !enabled {
+                t.dim
+            } else if hot {
+                t.strong
+            } else if active || tool == Tool::New {
+                t.accent
+            } else {
+                t.ink
+            };
+            let label = if bounds.w <= 28. { "" } else { caption };
+            let with_icon = bounds.w >= 95. || label.is_empty();
+            if with_icon {
+                let span = if label.is_empty() {
+                    14.
+                } else {
+                    19. + c.measure(label, 12., 500)
+                };
+                icons::paint(
+                    c,
+                    symbol,
+                    Rect::new(r.x + (r.w - span) * 0.5, r.y + (r.h - 14.) * 0.5, 14., 14.),
+                    color,
+                );
+            }
+            if !label.is_empty() {
+                let pad = if with_icon { 19. } else { 0. };
+                c.centered(
+                    Rect::new(r.x + pad, r.y, r.w - pad, r.h),
+                    label,
+                    12.,
+                    500,
+                    color,
+                );
+            }
+        }
+        let fit = c.button(self.tools.fit, self.hot == Some(Tool::Fit));
         if self.hot == Some(Tool::Fit) {
             c.round(fit, 4.0, t.hover);
         }
@@ -970,7 +1261,7 @@ impl Graph {
         } else {
             t.dim
         };
-        let (x, y) = (fit.x + 13.0, fit.y + 14.0);
+        let (x, y) = (fit.x + fit.w * 0.5, fit.y + fit.h * 0.5);
         for (dx, dy) in [(-1.0, -1.0), (-1., 1.), (1., -1.), (1., 1.)] {
             c.line(
                 x + dx * 5.6,
@@ -1056,7 +1347,16 @@ impl Graph {
         let (s, color) = if clear {
             (filter.text.as_str(), t.ink)
         } else {
-            ("Filter notes…", t.dim)
+            (
+                if width >= 86. {
+                    "Filter notes…"
+                } else if width >= 32. {
+                    "Filter"
+                } else {
+                    ""
+                },
+                t.dim,
+            )
         };
         c.text(filter.origin, field.y + 6.5, s, 12.0, 400, color);
         if editing {
@@ -1078,10 +1378,14 @@ impl Graph {
             self.view.fit(&self.layout.points);
             c.clip(area);
             if self.nodes.is_empty() {
-                let text = if self.filter.text.is_empty() {
-                    "Create a note to start your graph"
-                } else {
+                let text = if !self.filter.text.is_empty() {
                     "No matching notes"
+                } else if !self.can_create {
+                    "No notes"
+                } else if area.w < 245. {
+                    "Double-click to create"
+                } else {
+                    "Double-click to create a note"
                 };
                 let (x, y) = self.view.center();
                 c.text(
@@ -1099,7 +1403,18 @@ impl Graph {
                 c.border(area, 0.0, t.fill, 1.0);
             }
             let label;
-            let status = if let Some(i) = self.hover {
+            let status = if self.linking()
+                && self
+                    .hover
+                    .is_some_and(|i| self.nodes[i].path.starts_with('?'))
+            {
+                "Choose an existing note"
+            } else if let Linking::Destination(from) = &self.linking {
+                label = format!("Choose destination · From {} · Esc to cancel", name(from));
+                &label
+            } else if self.linking() {
+                "Choose a starting note · Esc to cancel"
+            } else if let Some(i) = self.hover {
                 let p = &self.nodes[i].path;
                 if p.starts_with('?') {
                     label = format!("Unresolved · {}", name(p));
@@ -1116,7 +1431,14 @@ impl Graph {
                 (r.w - 28.0).max(0.),
                 24.0,
             ));
-            c.text(r.x + 14.0, r.y + r.h - 25.0, status, 12.0, 400, t.dim);
+            c.text(
+                r.x + 14.0,
+                r.y + r.h - 25.0,
+                status,
+                12.0,
+                400,
+                if self.linking() { t.accent } else { t.dim },
+            );
             c.pop();
             c.pop();
         }
@@ -1137,6 +1459,15 @@ impl Graph {
             .map(|p| self.view.screen(p))
             .collect();
         let faded = self.hover.is_some();
+        let source = match &self.linking {
+            Linking::Destination(path) => self.nodes.iter().position(|n| &n.path == path),
+            Linking::Source => self
+                .drag
+                .as_ref()
+                .and_then(|d| d.index)
+                .filter(|&i| !self.nodes[i].path.starts_with('?')),
+            Linking::Off => None,
+        };
         let outside = |x: f32, y: f32| {
             x < area.x - 18.0
                 || x > area.x + area.w + 18.0
@@ -1180,6 +1511,20 @@ impl Graph {
                 }
             }
         }
+        if let Some(i) = source {
+            let (x, y) = positions[i];
+            if let Some((u, v)) = self.pointer.filter(|&(u, v)| area.contains(u, v)) {
+                let (u, v) = self.hover.map_or((u, v), |j| positions[j]);
+                c.line(x, y, u, v, t.accent, 1.5);
+            }
+            let radius = self.nodes[i].radius(scale) + 4.;
+            c.border(
+                Rect::new(x - radius, y - radius, 2. * radius, 2. * radius),
+                radius,
+                t.accent,
+                1.5,
+            );
+        }
         let mut labels = Vec::new();
         for (i, node) in self.nodes.iter().enumerate() {
             let (x, y) = positions[i];
@@ -1188,16 +1533,24 @@ impl Graph {
             }
             let rr = node.radius(scale);
             let prominent = focus == Some(i)
+                || source == Some(i)
                 || self
                     .hover
                     .is_some_and(|h| self.nodes[h].neighbors.binary_search(&i).is_ok());
-            if prominent || (!faded && (z >= 0.42 || node.neighbors.len() as f32 * z > 1.5)) {
+            let visible = match self.labels {
+                Labels::Auto => !faded && (z >= 0.42 || node.neighbors.len() as f32 * z > 1.5),
+                Labels::More => true,
+                Labels::Focus => false,
+            };
+            if prominent || visible {
                 labels.push(i);
             }
             if focus == Some(i) {
                 continue;
             }
-            if faded && !prominent {
+            if source == Some(i) {
+                c.circle(x, y, rr, t.accent);
+            } else if faded && !prominent {
                 c.circle(x, y, rr, palette.dim_node);
             } else if node.path.starts_with('?') {
                 c.circle(x, y, rr + 0.5, palette.outline);
@@ -1377,6 +1730,127 @@ mod tests {
         g
     }
 
+    fn click(g: &mut Graph, (x, y): (f32, f32)) -> Option<GraphAction> {
+        g.press(x, y, false);
+        g.up(x, y)
+    }
+
+    #[test]
+    fn toolbar_stays_visible_and_disjoint_when_resized() {
+        let mut tools = Toolbar::default();
+        for width in (48..=1440).rev() {
+            let pane = Rect::new(270., 79., width as f32, 602.);
+            let area = tools.arrange(pane);
+            let rects = [
+                tools.new,
+                tools.link,
+                tools.labels,
+                tools.global,
+                tools.local,
+                tools.fit,
+                tools.filter,
+            ];
+            for (i, a) in rects.iter().enumerate() {
+                if width < 118 {
+                    assert_eq!(*a, Rect::default());
+                    continue;
+                }
+                assert!(
+                    a.x >= pane.x + 2.
+                        && a.x + a.w <= pane.x + pane.w - 2.
+                        && a.y >= pane.y + 2.
+                        && a.y + a.h <= area.y - 2.,
+                    "width {width}: {a:?}"
+                );
+                for b in &rects[i + 1..] {
+                    assert!(
+                        a.x + a.w <= b.x
+                            || a.y + a.h <= b.y
+                            || b.x + b.w <= a.x
+                            || b.y + b.h <= a.y,
+                        "width {width}: {a:?} overlaps {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn click_and_drag_emit_exact_paths_without_moving_nodes() {
+        let mut g = fixture();
+        g.permissions(true, true);
+        let link = (g.tools.link.x + 8., g.tools.link.y + 9.);
+        let source = g.view.screen(&g.layout.points[1]);
+        let target = g.view.screen(&g.layout.points[2]);
+        let missing = g.view.screen(&g.layout.points[4]);
+        let expected = || Some(GraphAction::Link("Map/B.md".into(), "Lake/B.md".into()));
+        assert_eq!(click(&mut g, link), None);
+        assert_eq!(click(&mut g, missing), None);
+        assert_eq!(click(&mut g, source), None);
+        assert_eq!(click(&mut g, missing), None);
+        assert_eq!(click(&mut g, target), expected());
+        assert!(!g.linking());
+        click(&mut g, link);
+        g.press(source.0, source.1, false);
+        assert!(g.mouse_move(target.0, target.1));
+        assert_eq!(g.up(target.0, target.1), expected());
+        assert!(!g.layout.points[1].pinned);
+        click(&mut g, link);
+        click(&mut g, source);
+        g.key(27, false, false);
+        assert_eq!(
+            click(&mut g, target),
+            Some(GraphAction::Open("Lake/B.md".into()))
+        );
+    }
+
+    #[test]
+    fn filtered_keyboard_linking_and_topology_removal() {
+        let mut g = fixture();
+        g.permissions(true, true);
+        let link = (g.tools.link.x + 8., g.tools.link.y + 9.);
+        click(&mut g, link);
+        g.key(9, false, false);
+        g.insert("Map/");
+        assert_eq!(g.nodes.len(), 1);
+        assert_eq!(g.key(13, false, false), None);
+        assert_eq!(g.nodes.len(), 5);
+        g.key(9, false, false);
+        g.insert("Lake/");
+        assert_eq!(
+            g.key(13, false, false),
+            Some(GraphAction::Link("Map/B.md".into(), "Lake/B.md".into()))
+        );
+        assert_eq!(g.nodes.len(), 5);
+        click(&mut g, link);
+        g.choose(0);
+        g.update(Some(Topology::default()), "");
+        assert!(!g.linking());
+    }
+
+    #[test]
+    fn creation_requires_permission_and_deliberate_release() {
+        let mut g = fixture();
+        let new = (g.tools.new.x + 8., g.tools.new.y + 7.);
+        let link = (g.tools.link.x + 8., g.tools.link.y + 7.);
+        let (x, y) = (g.view.area.x + 6., g.view.area.y + 10.);
+        assert_eq!(click(&mut g, new), None);
+        click(&mut g, link);
+        assert!(!g.linking());
+        g.press(x, y, true);
+        assert_eq!(g.up(x, y), None);
+        g.permissions(true, true);
+        assert_eq!(click(&mut g, new), Some(GraphAction::New));
+        g.press(new.0, new.1, false);
+        assert_eq!(g.up(x, y), None);
+        assert_eq!(click(&mut g, (x, y)), None);
+        g.press(x, y, true);
+        assert_eq!(g.up(x, y), Some(GraphAction::New));
+        g.press(x, y, true);
+        g.mouse_move(x + 16., y);
+        assert_eq!(g.up(x + 16., y), None);
+    }
+
     #[test]
     fn global_local_duplicate_labels_and_missing_paths() {
         let mut graph = fixture();
@@ -1384,7 +1858,7 @@ mod tests {
         assert_eq!(graph.nodes[1].label, "Map/B");
         assert_eq!(graph.nodes[2].label, "Lake/B");
         let button = graph.tools.local;
-        graph.down(button.x + 1., button.y + 1.);
+        graph.press(button.x + 1., button.y + 1., false);
         assert_eq!(graph.counts(), (3, 2));
         assert_eq!(graph.nodes[1].label, "B");
         assert_eq!(graph.nodes[2].path, "?Unwritten");
@@ -1400,24 +1874,36 @@ mod tests {
     fn editing_filter_and_keyboard_traversal_return_actual_paths() {
         let mut graph = fixture();
         let r = graph.tools.filter;
-        graph.down(r.x + 10., r.y + 5.);
+        graph.press(r.x + 10., r.y + 5., false);
         graph.up(r.x + 10., r.y + 5.);
         graph.insert("map/🌿");
         assert_eq!(graph.counts(), (0, 0));
         graph.key(8, false, false);
         assert_eq!(graph.counts(), (1, 0));
-        assert_eq!(graph.key(13, false, false).as_deref(), Some("Map/B.md"));
+        assert_eq!(
+            graph.key(13, false, false),
+            Some(GraphAction::Open("Map/B.md".into()))
+        );
         graph.key(65, true, false);
         assert_eq!(graph.selected_text(), "map/");
         graph.insert("unwritten");
-        assert_eq!(graph.key(13, false, false).as_deref(), Some("?Unwritten"));
+        assert_eq!(
+            graph.key(13, false, false),
+            Some(GraphAction::Open("?Unwritten".into()))
+        );
         graph.key(27, false, false);
         assert!(!graph.filtering());
         assert_eq!(graph.counts(), (5, 3));
         graph.key(0xdb, false, false);
-        assert_eq!(graph.key(13, false, false).as_deref(), Some("?Unwritten"));
+        assert_eq!(
+            graph.key(13, false, false),
+            Some(GraphAction::Open("?Unwritten".into()))
+        );
         graph.key(0xdd, false, false);
-        assert_eq!(graph.key(13, false, false).as_deref(), Some("A.md"));
+        assert_eq!(
+            graph.key(13, false, false),
+            Some(GraphAction::Open("A.md".into()))
+        );
     }
 
     #[test]
@@ -1430,10 +1916,10 @@ mod tests {
         assert!(g.mouse_move(x, y));
         assert_eq!(g.hover, Some(0));
         assert!(!g.mouse_move(x, y));
-        g.down(x, y);
-        assert_eq!(g.up(x + 1., y).as_deref(), Some("A.md"));
+        g.press(x, y, false);
+        assert_eq!(g.up(x + 1., y), Some(GraphAction::Open("A.md".into())));
         let corner = (g.view.area.x + 12., g.view.area.y + 14.);
-        g.down(corner.0, corner.1);
+        g.press(corner.0, corner.1, false);
         g.mouse_move(corner.0 + 40., corner.1);
         assert!(g.up(corner.0 + 40., corner.1).is_none());
         let (after, _) = g.view.screen(&g.layout.points[0]);
@@ -1443,7 +1929,7 @@ mod tests {
         let anchored = g.view.world(x, y);
         assert!((before.0 - anchored.0).abs() < 1e-6 && (before.1 - anchored.1).abs() < 1e-6);
         g.key(0x24, false, false);
-        g.down(x, y);
+        g.press(x, y, false);
         g.mouse_move(x + 45., y - 50.);
         assert!(g.up(x + 45., y - 50.).is_none());
         let p = g.layout.points[0];

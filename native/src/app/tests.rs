@@ -20,6 +20,137 @@ fn notes() -> App {
 }
 
 #[test]
+fn new_note_types_immediately_and_switches_out_of_graph_without_losing_edits() {
+    let dir = std::env::temp_dir().join(format!(
+        "stratanote-new-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut ws = Workspace::default();
+    ws.root = dir.canonicalize().unwrap().to_str().unwrap().to_owned();
+    ws.vault = storage::Vault::pinned(&ws.root).unwrap();
+    let mut app = App::default();
+    app.reset(ws);
+    app.action("new", "");
+    assert!(app.dialog.is_none() && app.focus == Focus::Editor);
+    assert_eq!(app.active, "Untitled.md");
+    app.insert("First line");
+    app.graph_mode(false);
+    app.key(78, true, false, false);
+    assert!(app.dialog.is_none() && app.mode == Mode::Note && app.focus == Focus::Editor);
+    assert_eq!(app.active, "Untitled 2.md");
+    app.insert("[[Untitled]]");
+    assert!(app.flush());
+    assert_eq!(
+        fs::read_to_string(dir.join("Untitled.md")).unwrap(),
+        "First line"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("Untitled 2.md")).unwrap(),
+        "[[Untitled]]"
+    );
+    app.graph_mode(true);
+    assert_eq!(app.graph.counts(), (2, 1));
+    app.key(78, true, true, false);
+    assert!(matches!(app.form, Form::New));
+    drop(app);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn graph_links_are_scoped_persistent_and_undoable_from_the_source() {
+    use crate::graph::GraphAction;
+    let dir = std::env::temp_dir().join(format!(
+        "stratanote-edges-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut ws = Workspace::default();
+    ws.root = dir.canonicalize().unwrap().to_str().unwrap().to_owned();
+    ws.vault = storage::Vault::pinned(&ws.root).unwrap();
+    ws.change(
+        [
+            ("A.md".into(), Some("One".into())),
+            ("B.md".into(), Some("Two".into())),
+            ("Folder/B.md".into(), Some("Three".into())),
+            ("Fence.md".into(), Some("~~~\ncode".into())),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut a = App::default();
+    a.reset(ws);
+    a.open("Folder/B.md");
+    a.graph_mode(false);
+    for _ in 0..2 {
+        a.graph_action(GraphAction::Link("A.md".into(), "B.md".into()));
+    }
+    assert!(a.mode == Mode::Graph && a.dialog.is_none());
+    assert_eq!(a.active, "Folder/B.md");
+    assert_eq!(a.graph.counts(), (4, 1));
+    assert!(a.flush());
+    assert_eq!(
+        fs::read_to_string(dir.join("A.md")).unwrap(),
+        "One\n\n[[/B.md]]"
+    );
+    assert_eq!(a.ws.index.backlinks("B.md"), ["A.md"]);
+    a.graph_action(GraphAction::Link("Fence.md".into(), "B.md".into()));
+    assert!(a.dialog.is_some());
+    a.dismiss();
+    a.open("A.md");
+    a.key(90, true, false, false);
+    assert!(a.flush());
+    assert_eq!(fs::read_to_string(dir.join("A.md")).unwrap(), "One");
+    a.graph_mode(false);
+    a.graph_action(GraphAction::New);
+    assert!(a.mode == Mode::Split && a.focus == Focus::Editor);
+    a.insert("Fresh");
+    assert!(a.flush());
+    assert_eq!(
+        fs::read_to_string(dir.join("Untitled.md")).unwrap(),
+        "Fresh"
+    );
+    drop(a);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn readonly_graph_and_link_picker_cannot_edit() {
+    let mut a = notes();
+    a.action("link", "");
+    assert!(a.dialog.is_none());
+    a.graph_action(crate::graph::GraphAction::Link(
+        "Hill.md".into(),
+        "B/Track.md".into(),
+    ));
+    assert!(a.dialog.is_some());
+    assert!(a.pending.is_empty());
+    assert!(a.ws.index.backlinks("B/Track.md").is_empty());
+}
+
+#[test]
+fn a_friend_cannot_create_outside_their_shared_notes() {
+    let mut app = notes();
+    for readonly in [true, false] {
+        app.ws.readonly = readonly;
+        assert!(!app.can_create());
+        app.key(78, true, false, false);
+        assert!(app.dialog.is_none() && app.ws.shared);
+        assert_eq!(app.count(), 4);
+    }
+    app.ws.owner = true;
+    assert!(app.can_create());
+}
+
+#[test]
 fn inaccessible_notes_stay_out_of_graph_and_choices_require_selection() {
     let mut a = notes();
     a.graph_mode(true);

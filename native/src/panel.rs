@@ -33,6 +33,7 @@ pub enum Command {
     Close, // hide panel only
     Action(String, Fields),
     Edit(String, String, String), // shared only: path, latest text
+    FinishSync,                   // allow the last local save to upload on normal exit
     Changed,                      // local vault sync only, rescan via Vault::snapshot() after flush
     Stop,                         // app close or local vault changed; exit worker
 }
@@ -42,7 +43,8 @@ pub enum Event {
     Status(String),
     Working(bool),
     Error(String),
-    Shared(String, bool, Fields), // enter/refresh, workspace name, can_edit, map of path->text (drafts included)
+    FocusShared(String),
+    Shared(String, bool, bool, Fields), // enter/refresh, workspace name, can_edit, map of path->text (drafts included)
     Acknowledged(String, String),
     Local,  // leave shared workspace
     Rescan, // sync wrote local files

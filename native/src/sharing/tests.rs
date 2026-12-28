@@ -183,7 +183,9 @@ fn offline_worker_journals_before_ack_and_refuses_stale_conflict_decisions() {
         done: Box::new(|_, _| panic!("Network error should not call success callback")),
     };
     w.finish(failed(0)).unwrap();
-    assert!(matches!(events.try_recv(),Ok(Event::Shared(_,true,notes)) if notes[PATH]=="base"));
+    assert!(
+        matches!(events.try_recv(),Ok(Event::Shared(_,true,false,notes)) if notes[PATH]=="base")
+    );
     w.command(Command::Edit(PATH.into(), "base".into(), "mine".into()))
         .unwrap();
     assert!(events
@@ -218,6 +220,84 @@ fn offline_worker_journals_before_ack_and_refuses_stale_conflict_decisions() {
     assert!(events.try_iter().any(|e| matches!(e, Event::Local)));
     assert!(!w.active);
     assert!(store.load().unwrap().is_none());
+    drop(w);
+    fs::remove_file(store.0.join("shared.lock")).unwrap();
+    fs::remove_dir(store.0).unwrap();
+}
+
+#[test]
+fn new_shared_notes_skip_deleted_names_and_check_the_owner() {
+    let vault = serde_json::json!({"id":"owner-id","kind":"owner","notes":[
+        {"path":"Untitled.md","text":null},
+        {"path":"Folder/untitled 2.md","text":"current"}
+    ]});
+    assert_eq!(
+        super::next_server_note(&vault, "owner-id").unwrap(),
+        "Untitled 3.md"
+    );
+    assert!(super::next_server_note(&vault, "different").is_err());
+    assert!(super::next_server_note(
+        &serde_json::json!({"id":"owner-id","kind":"owner"}),
+        "owner-id"
+    )
+    .is_err());
+}
+
+#[test]
+fn quick_share_selects_only_the_open_note_and_checks_the_revision() {
+    use super::Worker;
+    use crate::panel::{Command, Event, Fields, Item};
+    let store = temporary_store();
+    let mut snap = snapshot("saved", 3);
+    snap.kind = "owner".into();
+    let mut second = snap.notes[0].clone();
+    second.path = "Private.md".into();
+    snap.notes.insert(0, second);
+    let mut s = Session::new(
+        "https://example.org".into(),
+        "x".repeat(43),
+        snap.clone(),
+        false,
+    )
+    .unwrap();
+    s.cache.paused = true;
+    store.commit(&s).unwrap();
+    let (out, events) = crate::panel::Out::channel();
+    let mut w = Worker::with_store(out, Store(store.0.clone())).unwrap();
+    w.command(Command::Open).unwrap();
+    w.invite_note(PATH).unwrap();
+    let page = events
+        .try_iter()
+        .filter_map(|e| {
+            if let Event::Show(p) = e {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .last()
+        .unwrap();
+    assert!(page
+        .items
+        .iter()
+        .any(|i| matches!(i,Item::Check(id,name,true) if id=="n0" && name==PATH)));
+    assert!(page
+        .items
+        .iter()
+        .any(|i| matches!(i,Item::Check(id,_,false) if id=="edit")));
+    assert!(!page
+        .items
+        .iter()
+        .any(|i| matches!(i,Item::Check(_,name,_) if name=="Private.md")));
+    snap.notes[1].rev += 1;
+    w.session.as_mut().unwrap().reconcile(snap);
+    let fields = Fields::from([("n0".into(), "1".into())]);
+    assert!(w
+        .command(Command::Action("grant".into(), fields))
+        .unwrap_err()
+        .contains("selection changed"));
+    assert!(!w.active);
+    w.leave(false).unwrap();
     drop(w);
     fs::remove_file(store.0.join("shared.lock")).unwrap();
     fs::remove_dir(store.0).unwrap();
@@ -277,6 +357,38 @@ fn scoped_grants_default_to_read_only_and_reject_changes_since_review() {
     drop(w);
     fs::remove_file(store.0.join("shared.lock")).unwrap();
     fs::remove_dir(store.0).unwrap();
+}
+
+#[test]
+fn reverse_proxy_prefix_survives_invites_and_endpoint_validation() {
+    let expected = "https://notes.example.org/stratanote";
+    for input in [
+        "https://NOTES.example.org:443/stratanote",
+        "https://notes.example.org/stratanote/",
+    ] {
+        assert_eq!(origin(input).unwrap(), expected);
+        let code = "x".repeat(43);
+        let link = format!("{input}#invite={code}");
+        assert_eq!(invitation(&link).unwrap(), (expected.into(), code));
+    }
+    for bad in [
+        "https://notes.example.org/stratanote/..",
+        "https://notes.example.org/x/%2E%2e/stratanote",
+        "https://notes.example.org/stratanote/api",
+        "https://notes.example.org//stratanote",
+        "https://notes.example.org/stratanote//",
+        "https://notes.example.org/Stratanote",
+        "https://notes.example.org/stratanote?",
+        "https://notes.example.org/stratanote#",
+        "https://notes.example.org\\stratanote",
+        "https://a:private@notes.example.org/stratanote",
+        "https://@notes.example.org/stratanote",
+        "https://notes.example.org/\tstratanote",
+        "http://notes.example.org/stratanote",
+    ] {
+        assert!(origin(bad).is_err());
+        assert!(invitation(&format!("{bad}#invite={}", "x".repeat(43))).is_err());
+    }
 }
 
 #[test]

@@ -79,7 +79,7 @@ function Assert-Note([string]$Step, [string]$Path, [string]$Expected) {
     Wait-NoteState $Step { [IO.File]::Exists($Path) -and [IO.File]::ReadAllText($Path) -ceq $Expected }
     Write-Output "PASS $Step"
 }
-function Invoke-TestWindow([scriptblock]$Actions) {
+function Invoke-TestWindow([scriptblock]$Actions, [string]$Scene = 'test') {
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.WorkingDirectory = Split-Path -Parent $exe
     $start.UseShellExecute = $false
@@ -87,7 +87,7 @@ function Invoke-TestWindow([scriptblock]$Actions) {
     $start.WindowStyle = 'Hidden'
     foreach ($key in 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA') { $start.EnvironmentVariables[$key] = $profileDir }
     $start.EnvironmentVariables['STRATANOTE_TEST_VAULT'] = $vault
-    $start.EnvironmentVariables['STRATANOTE_SCENE'] = 'test'
+    $start.EnvironmentVariables['STRATANOTE_SCENE'] = $Scene
     $app = [Diagnostics.Process]::Start($start)
     try {
         $app.PriorityClass = 'BelowNormal'
@@ -119,6 +119,20 @@ function Invoke-NoteCase([string]$Name, [scriptblock]$Actions) {
 }
 
 $failures = [Collections.Generic.List[string]]::new()
+Invoke-NoteCase 'first-use' {
+    $defaultDir = Join-Path $profileDir 'StratanoteTestConfig\Documents\Stratanote'
+    Invoke-TestWindow {
+        Send-NoteClick 815 412
+        Send-NoteText 'Start typing'
+        Assert-Note 'welcome new note to typing' (Join-Path $defaultDir 'Untitled.md') 'Start typing'
+        Send-NoteClick 91 63
+        Send-NoteText '[[Untitled]]'
+        Assert-Note 'sidebar new note with link' (Join-Path $defaultDir 'Untitled 2.md') '[[Untitled]]'
+        Send-NoteKey 78 -Ctrl
+        Send-NoteText 'Third'
+        Assert-Note 'Ctrl+N without dialog' (Join-Path $defaultDir 'Untitled 3.md') 'Third'
+    } -Scene welcome
+}
 Invoke-NoteCase 'edit' {
     $text = 'A note with [[Target]]'
     Invoke-TestWindow {
@@ -138,11 +152,47 @@ Invoke-NoteCase 'edit' {
         Send-NoteText '!'
         Send-NoteKey 83 -Ctrl
         Assert-Note 'reopen and append' $homeNote ($text + '!')
-        Send-NoteKey 78 -Ctrl
+        Send-NoteKey 78 -Ctrl -Shift
         Send-NoteText 'New test note'
         Send-NoteKey 13
         Send-NoteText 'Created here'
         Assert-Note 'create and edit' (Join-Path $vault 'New test note.md') 'Created here'
+    }
+}
+Invoke-NoteCase 'link-picker' {
+    Invoke-TestWindow {
+        Send-NoteKey 65 -Ctrl
+        Send-NoteClick 1158 58
+        Send-NoteText 'Target'
+        Send-NoteKey 13
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'toolbar link with selected text' $homeNote '[[Target|First line]]'
+        Send-NoteKey 90 -Ctrl
+        Send-NoteKey 35 -Ctrl
+        Send-NoteKey 75 -Ctrl
+        Send-NoteText 'New destination'
+        Send-NoteKey 13
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'picker creates destination' (Join-Path $vault 'New destination.md') ''
+        Assert-Note 'link restored after undo and create' $homeNote 'First line[[New destination]]'
+    }
+}
+Invoke-NoteCase 'graph-link' {
+    Invoke-TestWindow {
+        Send-NoteKey 71 -Ctrl
+        Start-Sleep -Milliseconds 160
+        Send-NoteClick 537 103
+        Send-NoteClick 1210 103
+        Send-NoteText 'Field'
+        Send-NoteKey 13
+        Send-NoteClick 1210 103
+        Send-NoteText 'Target'
+        Send-NoteKey 13
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'graph creates a persistent link' $homeNote "First line`n`n[[Target]]"
+        Send-NoteClick 437 103
+        Send-NoteText 'Created in graph'
+        Assert-Note 'graph creates editable note' (Join-Path $vault 'Untitled.md') 'Created in graph'
     }
 }
 Invoke-NoteCase 'move' {

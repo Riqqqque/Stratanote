@@ -26,6 +26,23 @@ pub fn title(s: &str) -> &str {
     stem(s).rsplit('/').next().unwrap_or(s)
 }
 
+/// Avoid ambiguous wiki links even when a title belongs to another folder.
+pub(crate) fn untitled_name<'a>(paths: impl IntoIterator<Item = &'a String>) -> String {
+    let used: HashSet<_> = paths
+        .into_iter()
+        .map(|p| title(p).to_ascii_lowercase())
+        .collect();
+    if !used.contains("untitled") {
+        return "Untitled.md".into();
+    }
+    for n in 2..=used.len() + 1 {
+        if !used.contains(&format!("untitled {n}")) {
+            return format!("Untitled {n}.md");
+        }
+    }
+    unreachable!()
+}
+
 enum Journal {
     Write(Change),
     Barrier(Sender<Result<()>>),
@@ -105,7 +122,10 @@ pub struct Workspace {
     pub root: String,
     pub index: Index,
     pub paths: Vec<String>,
+    // A just-removed local path can still be in flight to a synced server.
+    retired_titles: HashSet<String>,
     pub shared: bool,
+    pub owner: bool,
     pub readonly: bool,
     pub dirty: Delta,
     writer: Option<Sender<Journal>>,
@@ -115,8 +135,13 @@ pub struct Workspace {
 impl Workspace {
     pub fn open(mode: &str, last: &BTreeMap<String, String>) -> Result<Option<Self>> {
         let vault = Vault::default();
-        let Some(root) = vault.open(mode)? else {
-            return Ok(None);
+        let root = if mode == "default" {
+            vault.open_fresh(&crate::platform::documents()?)?
+        } else {
+            let Some(root) = vault.open(mode)? else {
+                return Ok(None);
+            };
+            root
         };
         let mut ws = Self {
             root,
@@ -192,6 +217,19 @@ impl Workspace {
         self.partial = false;
         Ok(true)
     }
+    pub fn next_untitled(&self) -> Result<String> {
+        if !crate::sync::enabled(&self.root) {
+            return Ok(untitled_name(&self.paths));
+        }
+        let previous = crate::sync::previous_paths(&self.root)?;
+        Ok(untitled_name(
+            self.paths
+                .iter()
+                .chain(&self.retired_titles)
+                .chain(&previous),
+        ))
+    }
+
     pub fn reload(&mut self) -> Result<()> {
         if self.shared || self.root.is_empty() {
             return Ok(());
@@ -202,6 +240,9 @@ impl Workspace {
         let present: HashSet<_> = notes.iter().map(|n| n.path.as_str()).collect();
         for p in &self.paths {
             if !present.contains(p.as_str()) && !self.dirty.contains_key(p) {
+                if title(p).to_ascii_lowercase().starts_with("untitled") {
+                    self.retired_titles.insert(p.clone());
+                }
                 self.index.remove(p)
             }
         }
@@ -286,7 +327,10 @@ impl Workspace {
             if let Some(text) = t {
                 self.index.set_owned(&p, text)
             } else {
-                self.index.remove(&p)
+                self.index.remove(&p);
+                if title(&p).to_ascii_lowercase().starts_with("untitled") {
+                    self.retired_titles.insert(p);
+                }
             }
         }
         self.rebuild();
@@ -427,6 +471,15 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn untitled_names_are_unique_even_across_folders_and_letter_case() {
+        assert_eq!(untitled_name(&[]), "Untitled.md");
+        let mut paths = vec!["uNtItLeD.MD".into(), "Folder/Untitled 3.md".into()];
+        assert_eq!(untitled_name(&paths), "Untitled 2.md");
+        paths.push("Untitled 2.md".into());
+        assert_eq!(untitled_name(&paths), "Untitled 4.md");
+    }
+
     #[test]
     fn index_completion_preserves_active_saved_and_unsaved_edits() {
         let (tx, rx) = channel();

@@ -28,6 +28,7 @@ pub enum Icon {
     BookOpen,
     Link2,
     Check,
+    ImagePlus,
 }
 pub fn paint(c: &Canvas, icon: Icon, r: Rect, color: u32) {
     let index = icon as usize;

@@ -1,6 +1,5 @@
 use super::plan::{fingerprint, Baseline};
-use crate::{protection, storage::config_dir};
-use reqwest::Url;
+use crate::{protection, sharing::origin, storage::config_dir};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -17,31 +16,13 @@ pub(super) struct Server {
 
 impl Server {
     pub fn new(address: &str, key: &str) -> Result<Self, String> {
-        let address = address.trim();
-        let invalid =
-            "Enter an HTTPS server address without a path, or use loopback HTTP for local testing.";
-        let url = Url::parse(address).map_err(|_| invalid)?;
-        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        let (_, host) = address.split_once("://").ok_or(invalid)?;
-        if !(url.scheme() == "https" || (url.scheme() == "http" && local))
-            || url.host_str().is_none()
-            || host
-                .strip_suffix('/')
-                .unwrap_or(host)
-                .contains(['/', '\\', '@', '?', '#'])
-            || address.chars().any(char::is_whitespace)
-            || url.path() != "/"
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(invalid.into());
-        }
+        let endpoint = origin(address)?;
         let key = key.trim();
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Enter your server owner key.".into());
         }
         Ok(Self {
-            endpoint: url.origin().ascii_serialization(),
+            endpoint,
             key: key.to_owned(),
         })
     }

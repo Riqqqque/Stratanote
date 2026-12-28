@@ -1,4 +1,5 @@
 mod commands;
+mod composition;
 mod services;
 #[cfg(test)]
 mod tests;
@@ -87,6 +88,7 @@ enum Form {
     Recover,
     Trash,
     Switch(Vec<String>),
+    Link(String),
     Service(Service),
 }
 pub enum Cursor {
@@ -327,6 +329,9 @@ impl App {
     fn local(&self) -> bool {
         !self.ws.root.is_empty() && !self.ws.shared
     }
+    fn can_create(&self) -> bool {
+        !self.ws.shared || (self.ws.owner && !self.ws.readonly)
+    }
     fn refresh_graph(&mut self) {
         if self.ws.partial || self.mode == Mode::Note {
             return;
@@ -437,15 +442,19 @@ impl App {
         Ok(())
     }
     fn changed(&mut self) -> Result<()> {
+        self.changed_note(&self.active.clone())
+    }
+    fn changed_note(&mut self, p: &str) -> Result<()> {
         let topology = self.ws.index.topology;
-        let p = &self.active;
         let text = self.editors[p].text();
-        self.words = text.split_whitespace().count();
+        if p == self.active {
+            self.words = text.split_whitespace().count();
+        }
         if self.ws.shared {
             let old = self.ws.index.notes[p].clone();
-            self.pending.insert(p.clone(), text.clone());
+            self.pending.insert(p.into(), text.clone());
             self.ws.index.set(p, &text);
-            self.send(Service::Sharing, Command::Edit(p.clone(), old, text))?;
+            self.send(Service::Sharing, Command::Edit(p.into(), old, text))?;
         } else {
             self.ws.edit(p, text)?;
             self.save_due = Some(Instant::now() + Duration::from_millis(320));
@@ -470,6 +479,10 @@ impl App {
                 let s = platform::clipboard();
                 if !s.is_empty() {
                     self.insert(&s)
+                } else if !self.ws.readonly {
+                    if let Err(e) = self.photo(true) {
+                        self.error(e)
+                    }
                 }
             }
             Action::Rename => self.action("rename", &self.active.clone()),
@@ -616,6 +629,7 @@ impl App {
                 }
             }
         }
+        let _ = self.send(Service::Sync, Command::FinishSync);
         self.workers.clear();
         true
     }

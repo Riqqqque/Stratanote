@@ -2,8 +2,9 @@
 //! The window thread owns the factories, device targets and their caches.
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     os::windows::ffi::OsStrExt,
+    time::Instant,
 };
 use windows::{
     core::{w, Interface, Result as WinResult, PCWSTR},
@@ -38,6 +39,12 @@ impl Rect {
         self.x <= x && x < self.x + self.w && self.y <= y && y < self.y + self.h
     }
 
+    pub(crate) fn inset(self, x: f32, y: f32) -> Self {
+        let x = x.min(self.w.max(0.) * 0.5);
+        let y = y.min(self.h.max(0.) * 0.5);
+        Self::new(self.x + x, self.y + y, self.w - 2. * x, self.h - 2. * y)
+    }
+
     fn bounds(self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.x,
@@ -55,6 +62,45 @@ impl Rect {
             radiusY: radius,
         }
     }
+}
+
+struct Hover {
+    bounds: Rect,
+    start: Instant,
+    seen: bool,
+    moving: bool,
+}
+
+const HOVER_SECONDS: f32 = 0.16;
+
+// Keep both the animation and its outline inside the original click target.
+// A quick rise and short settling motion costs no frames once stationary.
+fn button_bounds(r: Rect, progress: f32) -> Rect {
+    let t = progress.clamp(0., 1.);
+    let lift = if t < 0.65 {
+        1. - (1. - t / 0.65).powi(2)
+    } else {
+        1. - 0.35 * ((t - 0.65) / 0.35).powi(2)
+    };
+    let mut visual = r.inset(1. - lift, 1.);
+    visual.y -= lift.min(r.h * 0.5);
+    visual
+}
+
+fn motion_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    };
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        );
+    }
+    enabled != 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +202,31 @@ fn pixel_format(alpha: D2D1_ALPHA_MODE) -> D2D1_PIXEL_FORMAT {
     }
 }
 
+type BitmapKey = (u64, u32, u32);
+const BITMAP_BUDGET: usize = 16 * 1024 * 1024;
+
+// Track large previews separately so scrolling through a long note cannot
+// evict every toolbar icon or leave hundreds of photos resident.
+#[derive(Default)]
+struct PreviewBudget(VecDeque<BitmapKey>);
+
+impl PreviewBudget {
+    fn touch(&mut self, key: BitmapKey, mut evict: impl FnMut(BitmapKey)) {
+        let size = |(_, w, h): BitmapKey| w as usize * h as usize * 4;
+        if size(key) <= 64 * 64 * 4 {
+            return;
+        }
+        self.0.retain(|&k| k != key);
+        self.0.push_back(key);
+        let mut bytes: usize = self.0.iter().copied().map(size).sum();
+        while self.0.len() > 12 || bytes > BITMAP_BUDGET {
+            let old = self.0.pop_front().unwrap();
+            bytes -= size(old);
+            evict(old);
+        }
+    }
+}
+
 // Brushes and bitmaps belong to just one target. The print path must not
 // borrow objects created by the display driver, even on the same monitor.
 struct Surface {
@@ -163,7 +234,8 @@ struct Surface {
     ink: ID2D1SolidColorBrush,
     current: Cell<Option<Color>>,
     clips: Cell<usize>,
-    images: RefCell<HashMap<(u64, u32, u32), ID2D1Bitmap>>,
+    images: RefCell<HashMap<BitmapKey, ID2D1Bitmap>>,
+    previews: RefCell<PreviewBudget>,
 }
 
 impl Surface {
@@ -175,6 +247,7 @@ impl Surface {
             current: Cell::new(Some(0)),
             clips: Cell::new(0),
             images: RefCell::new(HashMap::new()),
+            previews: RefCell::default(),
         })
     }
 
@@ -270,6 +343,7 @@ impl Style {
 struct Layout {
     shape: IDWriteTextLayout,
     width: f32,
+    height: f32,
 }
 
 impl Layout {
@@ -441,6 +515,7 @@ impl Fonts {
         let layout = Layout {
             shape,
             width: metrics.widthIncludingTrailingWhitespace,
+            height: metrics.height,
         };
         // Limit the cache by count and per-entry size. A long paragraph or
         // transient editor history must never become a second vault cache.
@@ -472,6 +547,8 @@ pub struct Canvas {
     lost: bool,
     dc: Option<Surface>,
     fonts: RefCell<Fonts>,
+    hover: RefCell<Vec<Hover>>,
+    motion: bool,
 }
 
 impl Canvas {
@@ -496,6 +573,8 @@ impl Canvas {
             size,
             display,
             fonts: RefCell::new(fonts),
+            hover: RefCell::new(Vec::new()),
+            motion: motion_enabled(),
             dc: None,
             lost: false,
         })
@@ -531,6 +610,9 @@ impl Canvas {
     }
 
     pub fn begin(&mut self, bg: Color) {
+        for h in self.hover.get_mut() {
+            h.seen = false;
+        }
         if self.lost {
             if let Ok(display) = Display::create(&self.factory, self.hwnd, self.size, self.dpi) {
                 self.display = display;
@@ -541,6 +623,7 @@ impl Canvas {
     }
 
     pub fn end(&mut self) -> bool {
+        self.hover.get_mut().retain(|h| h.seen);
         self.lost |= !self.display.surface.end();
         !self.lost
     }
@@ -604,10 +687,74 @@ impl Canvas {
     }
 
     pub fn border(&self, r: Rect, radius: f32, c: Color, width: f32) {
+        // Direct2D strokes straddle the path. The supplied rectangle is the
+        // outside edge, including when it ends exactly at a scroll boundary.
+        let half = width * 0.5;
+        let outline = r.inset(half, half).rounded(radius - half);
         let s = self.surface();
         unsafe {
             s.target
-                .DrawRoundedRectangle(&r.rounded(radius), s.brush(c), width, None);
+                .DrawRoundedRectangle(&outline, s.brush(c), width, None);
+        }
+    }
+
+    pub fn hover_animating(&self) -> bool {
+        self.hover.borrow().iter().any(|h| h.moving)
+    }
+
+    /// Paint at the returned rectangle but hit-test against the original.
+    pub fn button(&self, r: Rect, hot: bool) -> Rect {
+        if !hot || !self.motion {
+            return button_bounds(r, 0.);
+        }
+        let mut hover = self.hover.borrow_mut();
+        let now = Instant::now();
+        let progress = if let Some(h) = hover.iter_mut().find(|h| h.bounds == r) {
+            let t = (now - h.start).as_secs_f32() / HOVER_SECONDS;
+            if self.dc.is_none() {
+                h.seen = true;
+                h.moving = t < 1.;
+            }
+            t
+        } else if self.dc.is_none() {
+            hover.push(Hover {
+                bounds: r,
+                start: now,
+                seen: true,
+                moving: true,
+            });
+            0.
+        } else {
+            1.
+        };
+        button_bounds(r, progress)
+    }
+
+    pub fn centered(&self, r: Rect, text: &str, size: f32, weight: u16, c: Color) {
+        let Some(layout) = self
+            .fonts
+            .borrow_mut()
+            .shape(text, Style::new(size, weight, false, false))
+        else {
+            return;
+        };
+        let x = r.x + (r.w - layout.width).max(0.) * 0.5;
+        let y = r.y + (r.h - layout.height) * 0.5;
+        let clip = layout.width > r.w || layout.height > r.h;
+        if clip {
+            self.clip(r);
+        }
+        let s = self.surface();
+        unsafe {
+            s.target.DrawTextLayout(
+                point(x, y),
+                &layout.shape,
+                s.brush(c),
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+        if clip {
+            self.pop();
         }
     }
 
@@ -706,7 +853,7 @@ impl Canvas {
         let Some(len) = (pitch as usize).checked_mul(h as usize) else {
             return;
         };
-        if len == 0 {
+        if len == 0 || len > BITMAP_BUDGET {
             return;
         }
         let s = self.surface();
@@ -735,9 +882,13 @@ impl Canvas {
             };
             if images.len() >= 256 {
                 images.clear();
+                s.previews.borrow_mut().0.clear();
             }
             images.insert(k, bitmap);
         }
+        s.previews.borrow_mut().touch(k, |old| {
+            images.remove(&old);
+        });
         if let Some(bitmap) = images.get(&k) {
             unsafe {
                 s.target.DrawBitmap(
@@ -755,6 +906,40 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_and_outline_stay_inside_hit_target() {
+        for width in [20., 27.5, 32., 112., 428.] {
+            let hit = Rect::new(9.5, 45.25, width, 29.);
+            for step in 0..=100 {
+                let visual = button_bounds(hit, step as f32 / 100.);
+                let path = visual.inset(0.75, 0.75);
+                assert!(path.x >= hit.x + 0.75 && path.y >= hit.y + 0.75);
+                assert!(path.x + path.w + 0.75 <= hit.x + hit.w + 0.001);
+                assert!(path.y + path.h + 0.75 <= hit.y + hit.h + 0.001);
+            }
+            assert!(button_bounds(hit, 0.65).y < button_bounds(hit, 1.).y);
+            assert!(button_bounds(hit, 1.).y < button_bounds(hit, 0.).y);
+            assert_eq!(button_bounds(hit, 1.), button_bounds(hit, 2.));
+        }
+    }
+
+    #[test]
+    fn bitmap_budget_evicts_cold_previews_by_size_and_count() {
+        let mut cache = PreviewBudget::default();
+        for key in 0..4 {
+            cache.touch((key, 960, 960), |_| panic!("evicted too early"));
+        }
+        cache.touch((0, 960, 960), |_| panic!("should reuse"));
+        cache.touch((5, 64, 64), |_| panic!("icon"));
+        cache.touch((4, 960, 960), |old| assert_eq!(old.0, 1));
+        assert_eq!(cache.0.len(), 4);
+        for key in 6..21 {
+            cache.touch((key, 128, 128), |_| {});
+        }
+        assert_eq!(cache.0.len(), 12);
+        assert_eq!(cache.0.front().unwrap().0, 9);
+    }
 
     #[test]
     fn palette_and_half_open_rects() {

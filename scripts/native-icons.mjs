@@ -30,6 +30,7 @@ const names = [
   'BookOpen',
   'Link2',
   'Check',
+  'ImagePlus',
 ]
 const masks = names.map((name) => {
   const shapes = icons[name]

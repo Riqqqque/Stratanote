@@ -207,6 +207,23 @@ fn collect(root: &Path) -> Result<Vec<Note>> {
     Ok(notes)
 }
 
+// A first note must never implicitly open or scan a pre-existing folder.
+fn fresh_folder(documents: &Path) -> Result<PathBuf> {
+    for n in 1u64.. {
+        let path = documents.join(if n == 1 {
+            "Stratanote".into()
+        } else {
+            format!("Stratanote {n}")
+        });
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not create a notes folder in Documents. Use Open folder to choose a location. {e}")),
+        }
+    }
+    unreachable!()
+}
+
 impl Vault {
     pub fn catalog(&self) -> Result<Vec<String>> {
         self.run(|root| {
@@ -783,6 +800,15 @@ impl Vault {
         let Some(selected) = selected else {
             return Ok(None);
         };
+        self.bind(selected, matches!(mode, "pick" | "example"))
+            .map(Some)
+    }
+
+    pub fn open_fresh(&self, documents: &Path) -> Result<String> {
+        self.bind(fresh_folder(documents)?, true)
+    }
+
+    fn bind(&self, selected: PathBuf, remember: bool) -> Result<String> {
         let root = fs::canonicalize(selected).map_err(error)?;
         if !inspect(&root, true)? {
             return Err("Folder is missing".into());
@@ -793,7 +819,9 @@ impl Vault {
             .to_string();
         let mut current = self.0.lock().map_err(|_| "Vault lock unavailable")?;
         recover_interrupted(&root)?;
-        if matches!(mode, "pick" | "example") {
+        if remember {
+            let config = config_dir()?;
+            let last = config.join("last-folder.txt");
             fs::create_dir_all(&config).map_err(error)?;
             let tmp = staged(&last, &name)?;
             if let Err(e) = fs::rename(&tmp, &last) {
@@ -802,7 +830,7 @@ impl Vault {
             }
         }
         *current = Some(root);
-        Ok(Some(name))
+        Ok(name)
     }
 
     pub fn apply(&self, changes: Vec<Change>) -> Result<()> {
@@ -1021,6 +1049,26 @@ mod tests {
             before: before.map(str::to_owned),
             after: after.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn first_note_folder_is_exclusive_and_never_adopts_existing_content() {
+        let documents = Fixture::new();
+        let existing = fresh_folder(&documents.0).unwrap();
+        assert_eq!(existing, documents.0.join("Stratanote"));
+        fs::write(existing.join("Other.md"), "private").unwrap();
+        fs::write(documents.0.join("Stratanote 2"), "keep me").unwrap();
+        let new = fresh_folder(&documents.0).unwrap();
+        assert_eq!(new, documents.0.join("Stratanote 3"));
+        assert!(collect(&new).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(existing.join("Other.md")).unwrap(),
+            "private"
+        );
+        assert_eq!(
+            fs::read_to_string(documents.0.join("Stratanote 2")).unwrap(),
+            "keep me"
+        );
     }
 
     #[test]

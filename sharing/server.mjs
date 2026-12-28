@@ -55,17 +55,22 @@ function validPath(path) {
   );
 }
 function validOrigin(value) {
+  const invalid = "Use HTTPS or loopback HTTP with an optional /stratanote path";
+  // Check the raw path before URL normalizes dot segments and backslashes.
+  requireThat(
+    typeof value === "string" &&
+      /^https?:\/\/[^/?#@%\\\s\p{Cc}]+(?:\/stratanote)?\/?$/u.test(value) &&
+      URL.canParse(value),
+    invalid,
+  );
   const u = new URL(value);
   requireThat(
-    !u.username &&
-      !u.password &&
-      u.href === u.origin + "/" &&
-      (u.protocol === "https:" ||
-        (u.protocol === "http:" &&
-          ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname))),
-    "Use an HTTPS origin or loopback HTTP for local testing",
+    u.protocol === "https:" ||
+      (u.protocol === "http:" &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)),
+    invalid,
   );
-  return u.origin;
+  return u.origin + u.pathname.replace(/\/$/, "");
 }
 function revision(user, path, text, rev, at) {
   requireThat(typeof text === "string", "Expected Markdown text");

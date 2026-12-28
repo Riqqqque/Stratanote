@@ -29,6 +29,21 @@ pub fn enabled(root: &str) -> bool {
     !root.is_empty() && config::location(root).is_ok_and(|file| file.is_file())
 }
 
+/// Include tombstones and paused connections. A name that looks free on disk
+/// may still identify a shared note while an offline change awaits review.
+pub(crate) fn previous_paths(root: &str) -> Result<Vec<String>, String> {
+    Ok(Config::load(root)?
+        .map(|cfg| cfg.base.into_keys().collect())
+        .unwrap_or_default())
+}
+
+/// Used for checking that a Share button targets the same owner's workspace.
+pub(crate) fn connected_owner(root: &str) -> Result<Option<(String, String)>, String> {
+    Ok(Config::load(root)?
+        .filter(|cfg| !cfg.paused)
+        .map(|cfg| (cfg.server.endpoint, cfg.id)))
+}
+
 enum Screen {
     Home,
     Preview(Preview),
@@ -163,6 +178,23 @@ impl Worker {
     fn command(&mut self, cmd: Command) -> bool {
         match cmd {
             Command::Stop => return false,
+            Command::FinishSync => {
+                // A close immediately after editing enqueues Changed before this
+                // command. Give it one bounded chance to reach the server. Never
+                // wait for a long poll or an offline retry. The local Markdown
+                // and acknowledged baseline survive even if the deadline expires.
+                let until = Instant::now() + Duration::from_secs(2);
+                while self.active()
+                    && Instant::now() < until
+                    && (self.job.is_some() || self.due.is_some_and(|due| due <= Instant::now()))
+                {
+                    self.advance();
+                    if self.job.is_some() {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                return false;
+            }
             Command::Open => {
                 self.visible = true;
                 self.home();
@@ -172,7 +204,9 @@ impl Worker {
                 self.home();
             }
             Command::Changed if self.active() => {
-                self.schedule(650);
+                // This event follows a durable, already debounced local write.
+                // One request may run at a time. Additional edits queue a fresh scan.
+                self.schedule(0);
                 if self.status == "Vault synchronized" {
                     self.status("Vault changes pending");
                 }

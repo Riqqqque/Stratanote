@@ -7,6 +7,57 @@ fn loaded(text: &str) -> Editor {
 }
 
 #[test]
+fn linking_another_note_appends_a_paragraph_and_restores_selection_on_undo() {
+    for (text, expected) in [
+        ("", "[[A]]"),
+        ("title", "title\n\n[[A]]"),
+        ("title\n", "title\n\n[[A]]"),
+        ("title\n\n", "title\n\n[[A]]"),
+    ] {
+        let mut e = loaded(text);
+        e.key(65, true, false, false);
+        assert_eq!(e.selected_for_link(), text);
+        assert_eq!(e.append_link("[[A]]"), Action::Changed);
+        assert_eq!(e.text(), expected);
+        assert_eq!(e.selection.cursor, expected.len());
+        e.history(false);
+        assert_eq!(e.selected_for_link(), text);
+    }
+}
+
+#[test]
+fn inline_photos_are_undoable_atomic_blocks_in_a_shared_note() {
+    let mut e = loaded("before\r\nafter");
+    e.move_to(6, false);
+    let bitmap = image::DynamicImage::new_rgb8(60, 35);
+    assert_eq!(
+        e.insert_bitmap("", "Shared.md", bitmap).unwrap(),
+        Action::Changed
+    );
+    assert_eq!(e.line(0), "before");
+    assert!(e.line(1).starts_with("![Photo](data:image/png;base64,"));
+    assert_eq!(e.line(2), "after");
+    assert_eq!(e.index(e.selection.cursor), 2);
+    let text = e.text();
+    e.history(false);
+    assert_eq!(e.text(), "before\r\nafter");
+    e.history(true);
+    assert_eq!(e.text(), text);
+    e.key(37, false, false, false);
+    e.key(37, false, true, false);
+    assert_eq!(e.selected_for_link(), e.line(1));
+    e.key(46, false, false, false);
+    assert_eq!(e.text(), "before\r\n\r\nafter");
+    e.history(false);
+    assert_eq!(e.text(), text);
+    let mut code = loaded("\x60\x60\x60\n\n\x60\x60\x60");
+    code.move_to(4, false);
+    assert!(code
+        .insert_bitmap("", "Code.md", image::DynamicImage::new_rgb8(2, 2))
+        .is_err());
+}
+
+#[test]
 fn undo_redo_and_fresh_input_after_undo() {
     let mut e = loaded("ready\n");
     for ch in ["a", "é", "木"] {

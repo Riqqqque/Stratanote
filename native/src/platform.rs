@@ -40,6 +40,30 @@ pub fn notify_service() {
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+
+pub fn documents() -> Result<std::path::PathBuf, String> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
+
+    if cfg!(test) || std::env::var_os("STRATANOTE_TEST_VAULT").is_some() {
+        let documents = crate::storage::config_dir()?.join("Documents");
+        std::fs::create_dir_all(&documents).map_err(|e| e.to_string())?;
+        return Ok(documents);
+    }
+    // Use the user's actual Documents location, including Windows folder redirection.
+    unsafe {
+        let mut ptr = null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Documents, 0, null_mut(), &mut ptr);
+        let path = if hr >= 0 && !ptr.is_null() {
+            windows::core::PWSTR(ptr).to_string().ok()
+        } else {
+            None
+        };
+        CoTaskMemFree(ptr.cast());
+        path.map(std::path::PathBuf::from)
+            .ok_or_else(|| "Documents is unavailable. Use Open folder to choose a location.".into())
+    }
+}
+
 pub fn copy(text: &str) {
     let data = wide(text);
     unsafe {
@@ -85,6 +109,67 @@ pub fn clipboard() -> String {
         text
     }
 }
+pub fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits
+}
+
+pub fn clipboard_bitmap() -> Result<Option<image::DynamicImage>, String> {
+    use windows_sys::Win32::System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    const CF_DIB: u32 = 8;
+    // The clipboard owns this allocation. Copy only the bounded DIB while
+    // locked, then release the clipboard before any decoding or network I/O.
+    let bytes = unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("Clipboard busy. Try again.".into());
+        }
+        let handle = GetClipboardData(CF_DIB);
+        if handle.is_null() {
+            CloseClipboard();
+            return Ok(None);
+        }
+        let size = if handle.is_null() {
+            0
+        } else {
+            GlobalSize(handle)
+        };
+        let mut bytes = Vec::new();
+        if (1..=128 * 1024 * 1024).contains(&size) {
+            let pointer = GlobalLock(handle).cast::<u8>();
+            if !pointer.is_null() {
+                bytes.extend_from_slice(std::slice::from_raw_parts(pointer, size));
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        bytes
+    };
+    if bytes.is_empty() {
+        return Err("Choose a smaller clipboard image.".into());
+    }
+    decode_bitmap(&bytes).map(Some)
+}
+
+pub fn decode_bitmap(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    use image::{codecs::bmp::BmpDecoder, ImageDecoder};
+    let invalid = "Choose a smaller clipboard image.";
+    let mut decoder = BmpDecoder::new_without_file_header(std::io::Cursor::new(bytes))
+        .map_err(|_| "Cannot read this clipboard image.")?;
+    let limits = image_limits();
+    if decoder.total_bytes() > limits.max_alloc.unwrap_or_default() {
+        return Err(invalid.into());
+    }
+    decoder.set_limits(limits).map_err(|_| invalid)?;
+    let image = image::DynamicImage::from_decoder(decoder).map_err(|_| invalid)?;
+    Ok(image)
+}
+
 pub fn quit() {
     WINDOW.with(|w| unsafe {
         PostMessageW(w.get(), WM_CLOSE, 0, 0);
@@ -258,7 +343,7 @@ impl Host {
                 self.size(hwnd);
             }
             WM_TIMER => {
-                redraw = self.app.tick();
+                redraw = self.app.tick() | self.canvas.hover_animating();
             }
             WM_SETFOCUS => self.app.focus_window(true),
             WM_KILLFOCUS => self.app.focus_window(false),
@@ -285,7 +370,11 @@ impl Host {
                     hwndTrack: hwnd,
                     dwHoverTime: 0,
                 };
-                TrackMouseEvent(&mut track);
+                // The OS pointer never enters an offscreen test window. Let
+                // the harness deliver leave events with the synthetic moves.
+                if !self.test {
+                    TrackMouseEvent(&mut track);
+                }
                 redraw = self.app.motion(x, y, wp & 1 != 0);
                 self.cursor();
             }
@@ -565,7 +654,15 @@ unsafe fn start() -> Result<(), String> {
         {
             wake();
         }
-        let next = HOST.with(|s| s.borrow().as_ref().and_then(|host| host.app.interval()));
+        let next = HOST.with(|s| {
+            s.borrow().as_ref().and_then(|host| {
+                if !host.app.hidden && host.canvas.hover_animating() {
+                    Some(16)
+                } else {
+                    host.app.interval()
+                }
+            })
+        });
         if next != scheduled {
             KillTimer(hwnd, 1);
             if let Some(ms) = next {

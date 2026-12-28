@@ -73,8 +73,15 @@ impl Editor {
             let end = self.line_end(i);
             let length = end - start;
             let h = self.lines[i].height;
+            let photo = self.photo_range(i).is_some();
             let estimate = if h > 0. {
                 h
+            } else if photo {
+                if source {
+                    46.
+                } else {
+                    280.
+                }
             } else if length == 0 && !source {
                 10.4
             } else {
@@ -88,7 +95,7 @@ impl Editor {
                 y += estimate;
                 continue;
             }
-            let edit = focused && selected.contains(&i);
+            let edit = focused && selected.contains(&i) && !photo;
             if self.lines[i].layout.as_ref().is_none_or(|l| l.edit != edit) {
                 let text = &self.doc[start..end];
                 let setext_level = if !text.is_empty() && i + 1 < self.lines.len() {
@@ -100,16 +107,20 @@ impl Editor {
                     && setext(text) > 0
                     && !self.line(i - 1).is_empty()
                     && self.lines[i - 1].flow == Flow::Prose;
-                let shape = Layout::new(
-                    c,
-                    text,
-                    self.lines[i].flow,
-                    source,
-                    edit,
-                    width,
-                    setext_level,
-                    underline,
-                );
+                let shape = if photo {
+                    Layout::photo(&self.photo_root, text, width, source)
+                } else {
+                    Layout::new(
+                        c,
+                        text,
+                        self.lines[i].flow,
+                        source,
+                        edit,
+                        width,
+                        setext_level,
+                        underline,
+                    )
+                };
                 self.lines[i].height = shape.height();
                 self.lines[i].layout = Some(Box::new(shape));
             }
@@ -382,6 +393,8 @@ struct Row {
 }
 
 pub(super) struct Layout {
+    photo: Option<photos::Preview>,
+    photo_line: bool,
     markup: Markup,
     source: bool,
     edit: bool,
@@ -559,6 +572,41 @@ fn wrap(cells: &mut [Cluster], s: &str, width: f32) -> Vec<Row> {
 }
 
 impl Layout {
+    fn photo(root: &str, text: &str, width: f32, source: bool) -> Self {
+        let photo = if source {
+            None
+        } else {
+            photos::Preview::load(root, text)
+        };
+        let (w, h) = photo
+            .as_ref()
+            .map_or((width.min(if source { 390. } else { 205. }), 30.), |img| {
+                img.fit(width)
+            });
+        Self {
+            photo,
+            photo_line: true,
+            markup: Markup::default(),
+            edit: false,
+            source,
+            inset: 0.,
+            pad: 0.,
+            row_height: h.max(26.) + 16.,
+            clusters: vec![Cluster {
+                bytes: 0..text.len(),
+                x: 0.,
+                width: w,
+                style: Style::default(),
+                break_after: true,
+            }],
+            rows: vec![Row {
+                clusters: 0..1,
+                bytes: 0..text.len(),
+                width: w,
+            }],
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         c: &Canvas,
@@ -607,6 +655,8 @@ impl Layout {
             (width - inset - if markup.block { inset } else { 0. }).max(1.),
         );
         Self {
+            photo: None,
+            photo_line: false,
             markup,
             source,
             edit,
@@ -712,6 +762,51 @@ impl Layout {
         let mid = rect.y + rect.h * 0.5;
         let info = &self.rows[row];
         let m = &self.markup;
+        if self.photo_line {
+            let bounds = Rect::new(rect.x, rect.y + 6., info.width, rect.h - 12.);
+            let selected = !selection.is_empty() && selection.start < text.len();
+            if selected {
+                c.round(
+                    Rect::new(bounds.x - 3., bounds.y - 2., bounds.w + 6., bounds.h + 4.),
+                    4.,
+                    t.selected,
+                );
+            }
+            let painted = self.photo.as_ref().is_some_and(|image| {
+                let (w, h) = image.fit(rect.w);
+                image.paint(c, Rect::new(rect.x, mid - h * 0.5, w, h))
+            });
+            if !painted {
+                c.round(bounds, 4., t.panel);
+                c.clip(bounds);
+                if self.source {
+                    c.styled(
+                        rect.x + 8.,
+                        mid - 7.5,
+                        &photos::source_label(text),
+                        13.,
+                        400,
+                        t.sub,
+                        false,
+                        true,
+                    );
+                } else {
+                    c.text(
+                        rect.x + 10.,
+                        mid - 7.5,
+                        "Photo unavailable",
+                        13.,
+                        500,
+                        t.sub,
+                    );
+                }
+                c.pop();
+            }
+            if selected || pointer.is_some_and(|(x, y)| bounds.contains(x, y)) {
+                c.border(bounds, 2., if selected { t.accent } else { t.dim }, 1.);
+            }
+            return;
+        }
         if m.block && !self.source {
             c.fill(
                 Rect::new(rect.x - self.inset, rect.y, rect.w + self.inset, rect.h),
@@ -811,6 +906,22 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_embeds_use_one_selectable_cluster_even_at_max_size() {
+        let text = format!(
+            "![Photo](data:image/jpeg;base64,{})",
+            "A".repeat((512usize * 1024).div_ceil(3) * 4)
+        );
+        let layout = Layout::photo("", &text, 400., true);
+        assert!(layout.photo.is_none());
+        assert!(layout.photo_line);
+        assert_eq!(layout.rows.len(), 1);
+        assert_eq!(layout.clusters.len(), 1);
+        assert_eq!(layout.hit(0, 0.), 0);
+        assert_eq!(layout.hit(0, 390.), text.len());
+        assert!(photos::source_label(&text).len() < 70);
+    }
 
     #[test]
     fn wrapping_covers_every_grapheme_exactly_once() {

@@ -103,7 +103,7 @@ async function fixture(t, allowAgentEdits = true) {
     const code = await invite(role);
     return (await rpc(null, "join", { name, code })).token;
   }
-  async function connect(token) {
+  async function connect(token, suffix = "") {
     const child = spawn(
       process.execPath,
       [
@@ -114,7 +114,7 @@ async function fixture(t, allowAgentEdits = true) {
         windowsHide: true,
         stdio: ["pipe", "pipe", "inherit"],
         env: {
-          STRATANOTE_ENDPOINT: origin,
+          STRATANOTE_ENDPOINT: origin + suffix,
           STRATANOTE_AGENT_TOKEN: token,
           UV_THREADPOOL_SIZE: "1",
         },
@@ -178,6 +178,7 @@ async function fixture(t, allowAgentEdits = true) {
   }
   return {
     owner,
+    server: services[0],
     rpc,
     invite,
     joinFriend,
@@ -192,6 +193,29 @@ async function fixture(t, allowAgentEdits = true) {
     },
   };
 }
+
+test("the MCP client preserves the prefix at the proxy boundary", async (t) => {
+  const { owner, rpc, connect, server } = await fixture(t);
+  const { token } = await rpc(owner, "grant", {
+    name: "Reader",
+    role: "read",
+    paths: [shared],
+  });
+  const requests = [];
+  server.prependListener("request", (req) => {
+    requests.push(req.url);
+    req.url = req.url.replace(/^\/stratanote\//, "/");
+  });
+  const reader = await connect(token, "/stratanote/");
+  const { notes } = await reader.call("list_notes");
+  assert.deepEqual(
+    notes.map((n) => n.path),
+    [shared],
+  );
+  assert.ok(requests.length > 0);
+  assert.ok(requests.every((path) => path === "/stratanote/api/snapshot"));
+  await reader.close();
+});
 
 test(
   "two friends and two stdio agents converge after competing edits, undo, restart and revocations",

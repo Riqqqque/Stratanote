@@ -176,6 +176,8 @@ fn owner_binding_and_request_size_checks() {
         "http://notes.invalid",
         "https://a@notes.invalid",
         "https://notes.invalid/api",
+        "https://notes.invalid/stratanote/api",
+        "https://notes.invalid/stratanote/..",
         "https://notes.invalid?key=secret",
         "https://notes.invalid#x",
         "file:///folder",
@@ -190,6 +192,12 @@ fn owner_binding_and_request_size_checks() {
     ] {
         assert!(Server::new(address, "test").is_ok());
     }
+    assert_eq!(
+        Server::new("https://NOTES.invalid/stratanote/", "test")
+            .unwrap()
+            .endpoint,
+        "https://notes.invalid/stratanote"
+    );
     let cfg = Config {
         root: "first".into(),
         server: Server::new("https://notes.invalid", "test").unwrap(),
@@ -373,6 +381,37 @@ impl Drop for Device {
 }
 
 #[test]
+fn automatic_names_reserve_previous_paths_even_while_paused() {
+    let fixture = Fixture::new();
+    let mut ws = crate::workspace::Workspace::default();
+    ws.root = fixture.root().into();
+    ws.vault = Vault::pinned(&ws.root).unwrap();
+    let server = Server::new(&format!("http://{}", fixture.server), "synthetic-key").unwrap();
+    let base = serde_json::from_value(json!({
+        "Untitled.md":{"rev":1,"hash":"previous"},
+        "Untitled 2.md":{"rev":2,"hash":null}
+    }))
+    .unwrap();
+    Config {
+        root: ws.root.clone(),
+        server,
+        id: OWNER.into(),
+        paused: true,
+        base,
+    }
+    .save()
+    .unwrap();
+    assert_eq!(ws.next_untitled().unwrap(), "Untitled 3.md");
+    let path = "Untitled 3.md".to_owned();
+    ws.change([(path.clone(), Some("pending".into()))].into())
+        .unwrap();
+    ws.change([(path, None)].into()).unwrap();
+    assert_eq!(ws.next_untitled().unwrap(), "Untitled 4.md");
+    config::forget(&ws.root).unwrap();
+    assert_eq!(ws.next_untitled().unwrap(), "Untitled.md");
+}
+
+#[test]
 fn loopback_review_sync_pause_restart_and_disconnect() {
     let fixture = Fixture::new();
     let draft = fixture.folder.join(FILE);
@@ -423,10 +462,21 @@ fn loopback_review_sync_pause_restart_and_disconnect() {
         fixture.notes.lock().unwrap()[1].text.as_deref(),
         Some("offline")
     );
-    second.action("disconnect");
-    second.action("forget");
-    second.status("");
+    fs::write(&draft, "last edit").unwrap();
+    second.tx.send(Command::Changed).unwrap();
+    second.tx.send(Command::FinishSync).unwrap();
+    drop(second);
+    assert_eq!(
+        fixture.notes.lock().unwrap()[1].text.as_deref(),
+        Some("last edit")
+    );
+    let third = fixture.device();
+    third.status("Vault synchronized");
+    third.tx.send(Command::Open).unwrap();
+    third.action("disconnect");
+    third.action("forget");
+    third.status("");
     assert!(!enabled(fixture.root()));
-    assert_eq!(fs::read_to_string(&draft).unwrap(), "offline");
+    assert_eq!(fs::read_to_string(&draft).unwrap(), "last edit");
     assert_eq!(fixture.notes.lock().unwrap().len(), 2);
 }

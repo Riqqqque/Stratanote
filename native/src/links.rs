@@ -179,7 +179,21 @@ fn parse(path: &str, text: &str) -> Entry {
     let body = &text[meta.len()..];
     let mut searchable = path.to_lowercase();
     searchable.push('\n');
-    searchable.push_str(&text.to_lowercase());
+    if text.contains("](data:image/") {
+        for line in text.split_inclusive('\n') {
+            if let Some((alt, _)) = line
+                .strip_prefix("![")
+                .and_then(|s| s.split_once("](data:image/"))
+            {
+                searchable.push_str(&alt.to_lowercase());
+                searchable.push('\n');
+            } else {
+                searchable.push_str(&line.to_lowercase());
+            }
+        }
+    } else {
+        searchable.push_str(&text.to_lowercase());
+    }
     Entry {
         keys: note_keys(path, meta),
         links: parse_links(path, body, meta.len()).into_boxed_slice(),
@@ -237,6 +251,15 @@ fn parse_links(path: &str, body: &str, offset: usize) -> Vec<Link> {
         }
     }
     links
+}
+
+/// A graph edit must produce a real edge, never silently append to a code block.
+pub(crate) fn can_append_link(source: &str, text: &str, link: &str) -> bool {
+    let after = format!("{text}\n\n{link}");
+    let start = after.len() - link.len();
+    parse_links(source, &after, 0)
+        .last()
+        .is_some_and(|l| l.name.start >= start)
 }
 
 // A unique title, path, or backlink needs just a pointer to the indexed path.
@@ -570,6 +593,23 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_photos_leave_alt_text_searchable_and_link_offsets_intact() {
+        let mut index = Index::default();
+        index.set(
+            "A.md",
+            "![Sunset](data:image/png;base64,U29tZXRoaW5n)\r\n[[C]]",
+        );
+        index.set("C.md", "");
+        assert_eq!(index.search("SunSet"), ["A.md"]);
+        assert!(index.search("U29tZ").is_empty());
+        assert_eq!(index.backlinks("C.md"), ["A.md"]);
+        assert!(index.rename("C.md", "B.md").unwrap()["A.md"]
+            .as_ref()
+            .unwrap()
+            .ends_with("[[B]]"));
+    }
 
     #[test]
     fn prepared_queries_equal_literal_and_search_including_long_pastes() {

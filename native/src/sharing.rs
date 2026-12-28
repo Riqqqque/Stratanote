@@ -5,6 +5,7 @@ mod model;
 mod tests;
 mod transport;
 mod ui;
+pub(crate) use transport::origin;
 
 use crate::{
     panel::{Command, Event, Fields, Out},
@@ -108,6 +109,24 @@ struct Packet {
     done: Callback,
 }
 
+fn next_server_note(vault: &Value, owner: &str) -> Result<String> {
+    if vault["id"].as_str() != Some(owner) || vault["kind"] != "owner" {
+        return Err("Shared identity changed.".into());
+    }
+    let paths = vault["notes"]
+        .as_array()
+        .ok_or("Missing server notes.")?
+        .iter()
+        .map(|n| {
+            n["path"]
+                .as_str()
+                .map(String::from)
+                .ok_or("Missing note path.")
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(crate::workspace::untitled_name(&paths))
+}
+
 struct Worker {
     out: Out,
     client: reqwest::blocking::Client,
@@ -128,6 +147,7 @@ struct Worker {
     due: Option<Instant>,
     status: String,
     screen: Screen,
+    created: Option<(String, bool)>,
 }
 
 impl Worker {
@@ -176,6 +196,7 @@ impl Worker {
             due,
             status: "Connecting…".into(),
             screen: Screen::Home,
+            created: None,
         })
     }
 
@@ -191,6 +212,20 @@ impl Worker {
             Command::Close => {
                 self.open = false;
                 self.screen = Screen::Home;
+            }
+            Command::Action(id, _) if id == "quick_new" => {
+                if self.working || self.created.is_some() {
+                    return Err("Please wait for the current request.".into());
+                }
+                if !self.active || self.current()?.snapshot().kind != "owner" {
+                    return Err("Only the owner can create shared notes.".into());
+                }
+                // The normal snapshot omits deleted names. The owner-only vault
+                // includes them, and add still rejects simultaneous collisions.
+                self.call(Lane::Action, "vault", json!({}), |w, vault| {
+                    let path = next_server_note(&vault, &w.current()?.snapshot().id)?;
+                    w.create_on_server(path, String::new(), false)
+                })?;
             }
             Command::Action(id, fields) if self.open && !self.working => {
                 self.action(&id, fields)?
@@ -253,6 +288,7 @@ impl Worker {
         self.emit(Event::Shared(
             format!("{} · Shared", s.snapshot().name),
             s.snapshot().can_edit(),
+            s.snapshot().kind == "owner",
             s.visible(),
         ));
         self.refresh_home();
@@ -278,6 +314,7 @@ impl Worker {
     fn reset(&mut self) {
         // Late responses from a previous identity cannot alter the next one.
         self.generation += 1;
+        self.created = None;
         self.waiting = false;
         self.syncing = false;
         self.joining = false;
@@ -478,6 +515,21 @@ impl Worker {
             }
         } else if !self.active {
             self.announce();
+        }
+        if let Some((path, invite)) = self.created.take() {
+            if self.current()?.snapshot().note(&path).is_some() {
+                self.emit(Event::FocusShared(path.clone()));
+                if invite && self.open {
+                    self.invite_note(&path)?;
+                }
+            } else {
+                // A snapshot requested before the add can arrive after it.
+                if self.due.is_some() {
+                    self.created = Some((path, invite));
+                } else {
+                    self.error("The new shared note is no longer available.".into());
+                }
+            }
         }
         self.status(self.current()?.status());
         if let Some((path, draft)) = self.current()?.next_write() {

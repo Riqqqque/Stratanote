@@ -142,6 +142,32 @@ impl App {
         );
         Ok(())
     }
+    pub(super) fn share_local_note(&mut self) -> Result<()> {
+        self.service(Service::Sharing)?;
+        if matches!(self.form, Form::Service(Service::Sharing)) && self.local() {
+            let path = self.active.clone();
+            let text = self
+                .ws
+                .index
+                .notes
+                .get(&path)
+                .ok_or("Open a note first.")?
+                .clone();
+            let mut fields = Fields::from([("path".into(), path), ("text".into(), text)]);
+            if let Some((endpoint, owner)) = crate::sync::connected_owner(&self.ws.root)? {
+                fields.insert("endpoint".into(), endpoint);
+                fields.insert("owner".into(), owner);
+            } else if fields["text"].contains("Attachments/") {
+                let copy = crate::photos::share_copy(&self.ws.root, &fields["text"])?;
+                fields.insert("text".into(), copy);
+            }
+            self.send(
+                Service::Sharing,
+                Command::Action("publish_local".into(), fields),
+            )?;
+        }
+        Ok(())
+    }
     pub(crate) fn poll(&mut self) -> bool {
         let mut redraw = self.updater.poll(self.scene.is_empty() && self.prefs.auto);
         for key in [Service::Sync, Service::Backup, Service::Sharing] {
@@ -199,7 +225,8 @@ impl App {
             }
             Event::Status(s) => self.workers.get_mut(&k).unwrap().status = s,
             Event::Rescan => self.reload()?,
-            Event::Shared(name, editable, mut notes) => {
+            Event::FocusShared(path) if self.ws.shared => self.open(&path),
+            Event::Shared(name, editable, owner, mut notes) => {
                 for (p, text) in &self.pending {
                     if let Some(existing) = notes.get_mut(p) {
                         existing.clone_from(text)
@@ -214,6 +241,7 @@ impl App {
                     }
                     let mut ws = Workspace::default();
                     ws.shared = true;
+                    ws.owner = owner;
                     ws.readonly = !editable;
                     ws.root = name;
                     for (p, text) in notes {
@@ -222,6 +250,7 @@ impl App {
                     ws.rebuild();
                     self.reset(ws)
                 } else {
+                    self.ws.owner = owner;
                     self.ws.readonly = !editable;
                     for p in &self.ws.paths {
                         if !notes.contains_key(p) {

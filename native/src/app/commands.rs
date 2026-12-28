@@ -40,7 +40,32 @@ impl App {
         self.results()
     }
     fn results(&mut self) {
-        if let (Form::Switch(paths), Some(d)) = (&self.form, &mut self.dialog) {
+        if let (Form::Link(source), Some(d)) = (&self.form, &mut self.dialog) {
+            let name = d.fields["query"].trim();
+            let query = name.to_lowercase();
+            let mut rows: Vec<_> = self
+                .ws
+                .paths
+                .iter()
+                .filter(|p| *p != source && p.to_lowercase().contains(&query))
+                .take(100)
+                .map(|p| (p.clone(), stem(p).to_owned()))
+                .collect();
+            if !self.ws.shared
+                && !self.ws.root.is_empty()
+                && !name.is_empty()
+                && valid_name(name).is_ok_and(|path| {
+                    !self
+                        .ws
+                        .paths
+                        .iter()
+                        .any(|p| p.to_lowercase() == path.to_lowercase())
+                })
+            {
+                rows.push(("__create".into(), format!("Create and link “{name}”")));
+            }
+            d.set_results(rows)
+        } else if let (Form::Switch(paths), Some(d)) = (&self.form, &mut self.dialog) {
             let q = d.fields["query"].to_lowercase();
             d.set_results(
                 paths
@@ -99,6 +124,34 @@ impl App {
             Form::Switch(_) => {
                 self.dismiss();
                 self.open(id)
+            }
+            Form::Link(source) => {
+                if self.ws.readonly || self.ws.partial || source != self.active {
+                    return Err("Reopen the note to add a link.".into());
+                }
+                let target = if id == "__create" && self.local() {
+                    let path = valid_name(fields["query"].trim())?;
+                    if self
+                        .ws
+                        .paths
+                        .iter()
+                        .any(|p| p.to_lowercase() == path.to_lowercase())
+                    {
+                        return Err("This note already exists.".into());
+                    }
+                    if !self.flush() {
+                        return Ok(());
+                    }
+                    self.ws
+                        .change([(path.clone(), Some(String::new()))].into())?;
+                    self.tree.rebuild(&self.ws);
+                    self.refresh_graph();
+                    self.notify_sync();
+                    path
+                } else {
+                    id.into()
+                };
+                self.insert_link(&source, &target)?;
             }
             Form::New => self.create(&fields["path"])?,
             Form::Options(p) => {
@@ -176,12 +229,49 @@ impl App {
         if self.ws.partial
             && (matches!(
                 cmd,
-                "rename" | "remove" | "follow" | "trash" | "new" | "sync" | "backup"
+                "rename"
+                    | "remove"
+                    | "follow"
+                    | "link"
+                    | "trash"
+                    | "new"
+                    | "named"
+                    | "sync"
+                    | "backup"
+                    | "share-note"
             ) || (cmd == "reload" && self.ws.progress().is_some()))
         {
             return Err(if self.ws.progress().is_some(){"This action needs a complete index. You can keep editing notes while indexing finishes."}else{"Indexing stopped. Press F5 to retry."}.into());
         }
         match cmd {
+            "link" if self.mode != Mode::Graph && !self.ws.readonly && !self.active.is_empty() => {
+                if self
+                    .editors
+                    .get(&self.active)
+                    .is_some_and(|e| e.selected_for_link().contains(['[', ']', '|', '\n', '\r']))
+                {
+                    return Err("Select plain text on one line or place the cursor where the link should go.".into());
+                }
+                self.show(
+                    Form::Link(self.active.clone()),
+                    "Link a note",
+                    vec![Item::Input(
+                        "query".into(),
+                        if self.local() {
+                            "Search notes or type a new name"
+                        } else {
+                            "Search shared notes"
+                        }
+                        .into(),
+                        String::new(),
+                        false,
+                    )],
+                );
+                self.results();
+            }
+            "photo" if self.mode != Mode::Graph && !self.ws.readonly && !self.active.is_empty() => {
+                self.photo(false)?
+            }
             "sidebar" => self.collapsed = !self.collapsed,
             "files" | "search" => {
                 self.collapsed = false;
@@ -209,11 +299,36 @@ impl App {
                 self.focus = Focus::Editor;
             }
             "pick" | "example" if !self.ws.shared => self.select(cmd)?,
-            "new" if !self.ws.shared => {
-                if !self.local() {
-                    return self.select("pick");
+            "new" if self.ws.shared && self.can_create() => {
+                self.send(
+                    Service::Sharing,
+                    Command::Action("quick_new".into(), Fields::new()),
+                )?;
+            }
+            "share-note" if self.local() && !self.active.is_empty() => self.share_local_note()?,
+            "share-note" if self.ws.shared && self.ws.owner && !self.active.is_empty() => {
+                self.service(Service::Sharing)?;
+                if matches!(self.form, Form::Service(Service::Sharing)) {
+                    self.send(
+                        Service::Sharing,
+                        Command::Action(
+                            "quick_invite".into(),
+                            [("path".into(), self.active.clone())].into(),
+                        ),
+                    )?;
                 }
-                if self.flush() {
+            }
+            "new" | "named" if !self.ws.shared => {
+                if !self.local() {
+                    self.select("default")?;
+                }
+                if !self.local() || !self.flush() {
+                    return Ok(());
+                }
+                if cmd == "new" {
+                    let path = self.ws.next_untitled()?;
+                    self.create(&path)?;
+                } else {
                     self.show(
                         Form::New,
                         "New note",
@@ -419,7 +534,10 @@ impl App {
             return;
         }
         let cmd = match (vk, ctrl) {
+            (75, true) if !shift => "link",
+            (73, true) if shift => "photo",
             (188, true) => "settings",
+            (78, true) if shift && !self.ws.shared => "named",
             (78, true) => "new",
             (79, true) => "switch",
             (70, true) if shift => "search",
@@ -475,7 +593,7 @@ impl App {
                     return;
                 }
                 if let Some(p) = self.graph.key(vk, ctrl, shift) {
-                    self.node(p)
+                    self.graph_action(p)
                 }
             }
             Focus::Editor => {

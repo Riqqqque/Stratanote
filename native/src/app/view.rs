@@ -41,15 +41,41 @@ impl App {
     ) {
         let t = self.theme();
         let hot = self.hot(r);
+        let visual = c.button(r, hot);
         if hot || on {
-            c.round(r, 6., if hot { t.hover } else { t.selected });
+            c.round(visual, 6., if hot { t.hover } else { t.selected });
         }
         icon(
             c,
             i,
-            r,
+            visual,
             if r.w >= 31. { 18. } else { 16. },
             if on || hot { t.strong } else { t.dim },
+        );
+        hit(&mut self.hits, r, cmd, "", hint);
+    }
+    fn labeled_button(
+        &mut self,
+        c: &Canvas,
+        r: Rect,
+        i: Icon,
+        cmd: &'static str,
+        label: &'static str,
+        hint: &'static str,
+    ) {
+        let t = self.theme();
+        let hot = self.hot(r);
+        let visual = c.button(r, hot);
+        c.round(visual, 6., if hot { t.selected } else { t.hover });
+        let width = c.measure(label, 12., 600).ceil() + 2.;
+        let x = visual.x + (visual.w - width - 21.) * 0.5;
+        icon(c, i, rect(x, visual.y, 16., visual.h), 16., t.accent);
+        c.centered(
+            rect(x + 21., visual.y, width, visual.h),
+            label,
+            12.,
+            600,
+            t.strong,
         );
         hit(&mut self.hits, r, cmd, "", hint);
     }
@@ -126,22 +152,48 @@ impl App {
             self.tree.search,
         );
         let mut y = 46.;
+        let mut x = right - 6.;
         if !self.ws.root.is_empty() {
-            let mut x = if self.local() { mid - 61. } else { mid - 30. };
             for (i, cmd, hint) in [
-                (FilePlus2, "new", "New note · Ctrl+N"),
-                (RefreshCw, "reload", "Reload from disk · F5"),
-                (ArrowUpDown, "sort", "Reverse sort"),
                 (ChevronsDownUp, "collapse", "Collapse or expand folders"),
+                (ArrowUpDown, "sort", "Reverse sort"),
+                (RefreshCw, "reload", "Reload from disk · F5"),
             ] {
-                if self.ws.shared && matches!(cmd, "new" | "reload") {
+                if cmd == "reload" && self.ws.shared {
                     continue;
                 }
-                self.button(c, rect(x, y + 3., 28., 28.), i, cmd, hint, false);
-                x += 31.;
+                x -= 27.;
+                self.button(c, rect(x, y + 3., 27., 28.), i, cmd, hint, false);
             }
-            y += 40.;
         }
+        if self.can_create() {
+            let hint = if self.ws.shared {
+                "New server note · Ctrl+N"
+            } else {
+                "New note · Ctrl+N"
+            };
+            let width = x - 54.;
+            if width >= 83. {
+                self.labeled_button(
+                    c,
+                    rect(51., y + 3., width.min(96.), 28.),
+                    Plus,
+                    "new",
+                    "New note",
+                    hint,
+                );
+            } else {
+                self.button(
+                    c,
+                    rect(51., y + 3., 28., 28.),
+                    FilePlus2,
+                    "new",
+                    hint,
+                    false,
+                );
+            }
+        }
+        y += 40.;
         if self.tree.search {
             let r = rect(52., y, w - 16., 30.);
             let focus = self.focus == Focus::Search;
@@ -188,8 +240,9 @@ impl App {
             let b = rect(r.x, r.y.max(y), r.w, (r.y + 30.).min(h - 43.) - r.y.max(y));
             let hot = self.hot(b);
             let selected = !entry.folder && p == &self.active;
+            let visual = c.button(b, hot);
             if selected || hot {
-                c.round(r, 6., if selected { t.selected } else { t.hover });
+                c.round(visual, 6., if selected { t.selected } else { t.hover });
             }
             hit(
                 &mut self.hits,
@@ -212,7 +265,7 @@ impl App {
                     t.dim,
                 )
             }
-            let options = hot && !entry.folder && self.local();
+            let options = hot && b.h >= 29. && !entry.folder && self.local();
             let label = if entry.folder {
                 p.rsplit('/').next().unwrap()
             } else if self.tree.search {
@@ -220,9 +273,14 @@ impl App {
             } else {
                 title(p)
             };
-            text(
-                c,
-                rect(x, top, right - x - if options { 36. } else { 13. }, 32.),
+            let margin = (x - r.x).max(26.).min(r.w * 0.35);
+            c.centered(
+                rect(
+                    r.x + margin,
+                    if b.h >= 29. { visual.y } else { top + 1. },
+                    r.w - 2. * margin,
+                    if b.h >= 29. { visual.h } else { 30. },
+                ),
                 label,
                 if entry.folder { 13. } else { 14. },
                 if selected {
@@ -276,16 +334,10 @@ impl App {
         }
         c.pop();
         let vault = rect(50., h - 37., w - if self.local() { 45. } else { 10. }, 32.);
+        let v = c.button(vault, self.hot(vault));
         if self.hot(vault) {
-            c.round(vault, 6., t.hover)
+            c.round(v, 6., t.hover);
         }
-        icon(
-            c,
-            if self.ws.shared { Users } else { FolderOpen },
-            rect(55., h - 37., 20., 32.),
-            17.,
-            t.strong,
-        );
         let label = if self.ws.root.is_empty() {
             "Open folder"
         } else if self.ws.shared {
@@ -293,14 +345,16 @@ impl App {
         } else {
             self.ws.root.rsplit(['\\', '/']).next().unwrap_or_default()
         };
-        text(
+        let width = (c.measure(label, 14., 600) + 2.).min(v.w - 31.);
+        let left = v.x + (v.w - width - 24.) * 0.5;
+        icon(
             c,
-            rect(80., h - 37., vault.w - 31., 32.),
-            label,
-            14.,
-            600,
+            if self.ws.shared { Users } else { FolderOpen },
+            rect(left, v.y, 17., v.h),
+            17.,
             t.strong,
         );
+        c.centered(rect(left + 24., v.y, width, v.h), label, 14., 600, t.strong);
         hit(
             &mut self.hits,
             vault,
@@ -335,18 +389,19 @@ impl App {
         let end = x + w;
         c.fill(rect(x, 0., w, 40.), t.side);
         c.fill(rect(x, 39., w, 1.), t.line);
-        let strip = rect(x + 6., 0., w - 47., 40.);
+        let reserve = if self.can_create() { 36. } else { 0. };
+        let strip = rect(x + 6., 0., w - 47. - reserve, 40.);
         self.layout.tabs = strip;
         c.clip(strip);
         let total = self.tabs.len() + usize::from(self.mode == Mode::Graph);
         let width = if total == 0 {
             170.
         } else {
-            ((strip.w - 36.) / total as f32).clamp(116., 170.)
+            (strip.w / total as f32).clamp(116., 170.)
         };
         self.tab_x = self
             .tab_x
-            .clamp(0., (total as f32 * width + 36. - strip.w).max(0.));
+            .clamp(0., (total as f32 * width - strip.w).max(0.));
         if self.show_tab {
             if let Some(i) = self.tabs.iter().position(|p| p == &self.active) {
                 self.tab_x = self
@@ -369,9 +424,20 @@ impl App {
             let end = left + width;
             if end > strip.x && left < strip.x + strip.w {
                 if active || self.hot(r) {
-                    c.round(r, 8., if active { t.panel } else { t.hover });
+                    let visible = rect(
+                        left.max(strip.x),
+                        r.y,
+                        end.min(strip.x + strip.w) - left.max(strip.x),
+                        r.h,
+                    );
+                    let tab = if active {
+                        visible
+                    } else {
+                        c.button(visible, true)
+                    };
+                    c.round(tab, 8., if active { t.panel } else { t.hover });
                     c.fill(
-                        rect(left, 30., width, 10.),
+                        rect(tab.x, 30., tab.w, 10.),
                         if active { t.panel } else { t.hover },
                     )
                 }
@@ -383,9 +449,8 @@ impl App {
                     16.,
                     color,
                 );
-                text(
-                    c,
-                    rect(left + 29., 6., width - 59., 33.),
+                c.centered(
+                    rect(left + 29., 6., width - 58., 34.),
                     if graph { "Graph view" } else { title(p) },
                     13.,
                     if active { 600 } else { 400 },
@@ -401,13 +466,18 @@ impl App {
                     "",
                 );
                 let cross = rect(end - 26., 12., 22., 22.);
+                if cross.x < a || cross.x + cross.w > b {
+                    left = end;
+                    continue;
+                }
+                let cross = c.button(cross, self.hot(cross));
                 if self.hot(cross) {
                     c.round(cross, 5., t.selected)
                 }
                 icon(c, X, cross, 14., color);
                 hit(
                     &mut self.hits,
-                    rect(cross.x.max(a), 12., (end - 4.).min(b) - cross.x.max(a), 22.),
+                    rect(end - 26., 12., 22., 22.),
                     if graph { "graph" } else { "close-tab" },
                     p,
                     "Close tab",
@@ -415,17 +485,17 @@ impl App {
             }
             left = end;
         }
-        if self.local() {
+        c.pop();
+        if self.can_create() {
             self.button(
                 c,
-                rect(left + 5., 5., 29., 29.),
+                rect(left.min(strip.x + strip.w) + 5., 5., 29., 29.),
                 Plus,
                 "new",
-                "New note",
+                "New note · Ctrl+N",
                 false,
             )
         }
-        c.pop();
         self.button(
             c,
             rect(end - 38., 5., 30., 30.),
@@ -467,6 +537,55 @@ impl App {
                         false,
                     )
                 }
+                let compact = w < 405.;
+                if !self.ws.readonly {
+                    for (i, cmd, label, hint, width) in [
+                        (
+                            ImagePlus,
+                            "photo",
+                            "Photo",
+                            "Insert photo · Ctrl+Shift+I",
+                            70.,
+                        ),
+                        (Link2, "link", "Link", "Link another note · Ctrl+K", 62.),
+                    ] {
+                        if compact {
+                            right -= 28.;
+                            self.button(c, rect(right, 45., 28., 28.), i, cmd, hint, false);
+                        } else {
+                            right -= width + 5.;
+                            self.labeled_button(
+                                c,
+                                rect(right, 45., width, 28.),
+                                i,
+                                cmd,
+                                label,
+                                hint,
+                            );
+                        }
+                    }
+                }
+                if (self.local() || self.ws.owner) && compact {
+                    right -= 28.;
+                    self.button(
+                        c,
+                        rect(right, 45., 28., 28.),
+                        Users,
+                        "share-note",
+                        "Share this note",
+                        false,
+                    );
+                } else if self.local() || self.ws.owner {
+                    right -= 72.;
+                    self.labeled_button(
+                        c,
+                        rect(right, 45., 67., 28.),
+                        Users,
+                        "share-note",
+                        "Share",
+                        "Share this note",
+                    );
+                }
             }
         }
         let crumb = if graph {
@@ -489,7 +608,7 @@ impl App {
     fn empty(&mut self, c: &Canvas, r: Rect) {
         let t = self.theme();
         let mid = r.x + r.w / 2.;
-        let top = r.y + r.h * 0.43 - 121.;
+        let top = r.y + (r.h * 0.43 - 121.).max(8.).min((r.h - 293.).max(0.));
         icons::logo(c, rect(mid - 33., top, 66., 66.));
         c.text(
             mid - c.measure("Stratanote", 26., 700) / 2.,
@@ -500,26 +619,59 @@ impl App {
             t.strong,
         );
         let mut y = top + 128.;
+        if self.can_create() {
+            let b = rect(mid - 89., y, 178., 36.);
+            let v = c.button(b, self.hot(b));
+            c.round(v, 7., t.fill);
+            if self.hot(b) {
+                c.border(v, 7., t.accent, 1.5);
+            }
+            let start =
+                mid - (c.measure("New note", 14., 600) + c.measure("Ctrl+N", 12., 400) + 41.) * 0.5;
+            icon(c, Plus, rect(start, v.y, 18., v.h), 18., 0xffffff);
+            c.centered(
+                rect(start + 24., v.y, c.measure("New note", 14., 600) + 2., v.h),
+                "New note",
+                14.,
+                600,
+                0xffffff,
+            );
+            c.centered(
+                rect(
+                    2. * mid - start - c.measure("Ctrl+N", 12., 400) - 2.,
+                    v.y,
+                    c.measure("Ctrl+N", 12., 400) + 2.,
+                    v.h,
+                ),
+                "Ctrl+N",
+                12.,
+                400,
+                0xffffff,
+            );
+            hit(&mut self.hits, b, "new", "", "");
+            y += 44.;
+        }
         for (i, label, cmd) in [
             (FolderOpen, "Open folder", "pick"),
             (BookOpen, "Open example vault", "example"),
             (Users, "Join shared notes", "sharing"),
-            (FilePlus2, "New note", "new"),
             (Search, "Open note", "switch"),
         ] {
             if match cmd {
-                "new" => !self.local(),
                 "switch" => self.ws.paths.is_empty(),
                 _ => !self.ws.root.is_empty(),
             } {
                 continue;
             }
             let b = rect(mid - 89., y, 178., 34.);
+            let v = c.button(b, self.hot(b));
             if self.hot(b) {
-                c.round(b, 6., t.hover)
+                c.round(v, 6., t.hover)
             }
-            icon(c, i, rect(b.x + 7., y, 22., 34.), 17., t.dim);
-            c.text(b.x + 37., y + 8., label, 14., 400, t.ink);
+            let width = c.measure(label, 14., 400) + 2.;
+            let start = mid - (width + 24.) * 0.5;
+            icon(c, i, rect(start, v.y, 17., v.h), 17., t.dim);
+            c.centered(rect(start + 24., v.y, width, v.h), label, 14., 400, t.ink);
             hit(&mut self.hits, b, cmd, "", "");
             y += 40.;
         }
@@ -589,9 +741,14 @@ impl App {
                 continue;
             }
             if top < self.h {
-                let b = rect(x, top.max(40.), w, y - top.max(40.));
+                let b = rect(
+                    x + 2.,
+                    top.max(40.) + 1.,
+                    w - 4.,
+                    y.min(self.h) - top.max(40.) - 2.,
+                );
                 if self.hot(b) {
-                    c.round(b, 6., t.hover)
+                    c.round(c.button(b, true), 6., t.hover)
                 }
                 hit(&mut self.hits, b, "open", &p, "");
                 text(
@@ -703,6 +860,9 @@ impl App {
         } else {
             self.back_width.min(self.w * 0.35)
         };
+        // Keep room for the welcome actions and note toolbar when both
+        // side panes are expanded on a narrow window.
+        let back = back.min((self.w - x - 200.).max(0.));
         let w = self.w - x - back;
         let h = self.h - 104.;
         if side > 0. {
@@ -721,6 +881,10 @@ impl App {
         if editor.w > 0. {
             if let Some(e) = self.editors.get_mut(&self.active) {
                 self.layout.editor = editor;
+                e.photo_context(
+                    if self.ws.shared { "" } else { &self.ws.root },
+                    &self.active,
+                );
                 e.draw(
                     c,
                     editor,
@@ -743,6 +907,10 @@ impl App {
                 c.text(g.x + 20., g.y + 24., "Indexing links…", 14., 400, t.dim);
             } else {
                 self.layout.graph = g;
+                self.graph.permissions(
+                    self.can_create(),
+                    !self.ws.readonly && self.ws.paths.len() > 1,
+                );
                 self.graph
                     .draw(c, g, t, focused && self.focus == Focus::Graph);
             }
@@ -923,10 +1091,10 @@ impl App {
                 let action = e.down(x, y, shift, double, self.ws.readonly);
                 self.editor_action(action)
             }
-        } else if self.layout.graph.contains(x, y) {
+        } else if !right && self.layout.graph.contains(x, y) {
             self.focus = Focus::Graph;
             self.drag = Drag::Graph;
-            self.graph.down(x, y)
+            self.graph.press(x, y, double)
         }
     }
     pub fn motion(&mut self, x: f32, y: f32, pressed: bool) -> bool {
@@ -985,7 +1153,7 @@ impl App {
             }
             Drag::Graph => {
                 if let Some(p) = self.graph.up(x, y) {
-                    self.node(p)
+                    self.graph_action(p)
                 }
             }
             _ => (),

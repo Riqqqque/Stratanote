@@ -4,6 +4,7 @@
 mod layout;
 mod markdown;
 use crate::draw::{Canvas, Rect, Theme};
+use crate::photos;
 use layout::{Layout, ScreenRow};
 use markdown::Flow;
 use std::{
@@ -197,6 +198,7 @@ fn word_right(text: &str, pos: usize) -> usize {
 #[derive(Default)]
 pub struct Editor {
     doc: String,
+    photo_root: String,
     crlf: bool,
     lines: Vec<Line>,
     selection: Selection,
@@ -227,6 +229,83 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn selected_for_link(&self) -> &str {
+        &self.doc[self.selection.range()]
+    }
+
+    pub fn append_link(&mut self, link: &str) -> Action {
+        self.ensure_loaded();
+        let join = if self.doc.is_empty() || self.doc.ends_with("\n\n") {
+            ""
+        } else if self.doc.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let start = self.doc.len();
+        let input = format!("{join}{link}");
+        self.replace(
+            start..start,
+            &input,
+            Selection::at(start + input.len()),
+            Operation::Separate,
+        )
+    }
+
+    pub fn photo_context(&mut self, root: &str, _note: &str) {
+        if self.photo_root != root {
+            self.photo_root = root.into();
+            self.frame = None;
+            for line in &mut self.lines {
+                line.layout = None;
+                line.height = 0.;
+            }
+        }
+    }
+
+    pub fn insert_photo_file(
+        &mut self,
+        root: &str,
+        note: &str,
+        path: &std::path::Path,
+    ) -> Result<Action, String> {
+        self.insert_photo(root, note, &photos::read_file(path)?)
+    }
+
+    pub fn insert_photo(&mut self, root: &str, note: &str, bytes: &[u8]) -> Result<Action, String> {
+        self.insert_bitmap(root, note, photos::decode(bytes)?)
+    }
+
+    pub fn insert_bitmap(
+        &mut self,
+        root: &str,
+        note: &str,
+        image: image::DynamicImage,
+    ) -> Result<Action, String> {
+        self.ensure_loaded();
+        let range = self.selection.range();
+        if self.lines[self.index(range.start)].flow != Flow::Prose {
+            return Err("Insert photos outside code blocks and note properties.".into());
+        }
+        let url = photos::markdown(root, note, image)?;
+        let prefix = if range.start > 0 && !self.doc[..range.start].ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let mut input = format!("{prefix}{url}");
+        let cursor = range.start + input.len() + 1;
+        if !self.doc[range.end..].starts_with('\n') {
+            input.push('\n');
+        }
+        Ok(self.replace(range, &input, Selection::at(cursor), Operation::Separate))
+    }
+
+    fn photo_range(&self, line: usize) -> Option<Range<usize>> {
+        (self.lines[line].flow == Flow::Prose && photos::is_photo(self.line(line), self.source))
+            .then(|| self.lines[line].start..self.line_end(line))
+    }
+
     pub fn load(&mut self, text: &str) {
         if !self.lines.is_empty()
             && ((!self.crlf && self.doc == text) || (self.crlf && self.text() == text))
@@ -368,9 +447,19 @@ impl Editor {
     }
     pub fn insert(&mut self, text: &str) -> Action {
         self.ensure_loaded();
-        let input = normalize(text);
+        let mut input = normalize(text);
         let r = self.selection.range();
-        let pos = r.start + input.len();
+        let mut pos = r.start + input.len();
+        if !input.is_empty() && r.is_empty() {
+            if let Some(photo) = self.photo_range(self.index(r.start)) {
+                if r.start == photo.start && !input.ends_with('\n') {
+                    input.push('\n');
+                } else if r.start == photo.end && !input.starts_with('\n') {
+                    input.insert(0, '\n');
+                    pos += 1;
+                }
+            }
+        }
         let typed = r.is_empty() && !input.contains('\n') && input.chars().count() == 1;
         let action = self.replace(
             r,
@@ -387,6 +476,38 @@ impl Editor {
     }
     fn erase(&mut self, back: bool, word: bool) -> Action {
         let mut r = self.selection.range();
+        if r.is_empty() {
+            let i = self.index(r.start);
+            let end = self.line_end(i);
+            let start = self.lines[i].start;
+            // Never delete just one byte of a hidden image or merge its
+            // Markdown into the text in the adjacent paragraph.
+            if let Some(photo) = self.photo_range(i) {
+                if (back && r.start > start) || (!back && r.end < end) {
+                    r = photo;
+                } else {
+                    self.move_to(
+                        if back {
+                            start.saturating_sub(1)
+                        } else {
+                            (end + 1).min(self.doc.len())
+                        },
+                        false,
+                    );
+                    return Action::None;
+                }
+            } else if back && r.start == start && i > 0 && self.photo_range(i - 1).is_some() {
+                self.move_to(start - 1, false);
+                return Action::None;
+            } else if !back
+                && r.end == end
+                && i + 1 < self.lines.len()
+                && self.photo_range(i + 1).is_some()
+            {
+                self.move_to(end + 1, false);
+                return Action::None;
+            }
+        }
         let kind = if word || !r.is_empty() {
             Operation::Separate
         } else if back {
@@ -442,6 +563,11 @@ impl Editor {
     }
     fn format(&mut self, delimiter: &str) -> Action {
         let r = self.selection.range();
+        if self.photo_range(self.index(r.start)).is_some()
+            || self.photo_range(self.index(r.end)).is_some()
+        {
+            return Action::None;
+        }
         let n = delimiter.len();
         let middle = &self.doc[r.clone()];
         let (range, replacement, start) = if self.doc[..r.start].ends_with(delimiter)
@@ -851,11 +977,24 @@ impl Editor {
             27 => self.move_to(pos, false),
             37 | 39 => {
                 let right = vk == 39;
+                let photo = self.photo_range(i);
                 let dest = if !shift && !r.is_empty() {
                     if right {
                         r.end
                     } else {
                         r.start
+                    }
+                } else if let Some(block) = photo.filter(|block| {
+                    if right {
+                        pos < block.end
+                    } else {
+                        pos > block.start
+                    }
+                }) {
+                    if right {
+                        block.end
+                    } else {
+                        block.start
                     }
                 } else if ctrl {
                     if right {
@@ -974,6 +1113,13 @@ impl Editor {
             }
         }
         if let Some(row) = self.nearest(y) {
+            if !shift && row.rect.contains(x, y) {
+                if let Some(range) = self.photo_range(row.line) {
+                    self.move_to(range.start, false);
+                    self.move_to(range.end, true);
+                    return Action::None;
+                }
+            }
             let pos = if y >= row.rect.y + row.rect.h {
                 self.doc.len()
             } else if y < row.rect.y {

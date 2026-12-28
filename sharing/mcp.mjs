@@ -2,19 +2,18 @@
 import { createInterface } from "node:readline";
 
 function origin(value) {
+  // Retain the legacy /api spelling while accepting the fixed proxy prefix.
+  if (
+    !/^https?:\/\/[^/?#@%\\\s\p{Cc}]+(?:\/stratanote)?(?:\/api)?\/?$/u.test(
+      value,
+    )
+  )
+    throw Error();
   const u = new URL(value);
   const local = ["127.0.0.1", "[::1]", "localhost"].includes(u.hostname);
   if (u.protocol !== "https:" && !(local && u.protocol === "http:"))
     throw Error();
-  if (
-    u.username ||
-    u.password ||
-    u.search ||
-    u.hash ||
-    !/^\/(api\/?)?$/.test(u.pathname)
-  )
-    throw Error();
-  return u.origin;
+  return u.origin + u.pathname.replace(/(?:\/api)?\/?$/, "");
 }
 
 let endpoint;

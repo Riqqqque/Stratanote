@@ -9,6 +9,7 @@ mod graph;
 mod icons;
 mod links;
 mod panel;
+mod photos;
 mod platform;
 mod protection;
 mod providers;

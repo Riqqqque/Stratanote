@@ -34,40 +34,41 @@ pub(super) fn key(text: &str) -> Result<String> {
     }
 }
 
-fn server(input: &str) -> Result<Url> {
-    let invalid = "Use an HTTPS server address or loopback HTTP without a path.";
+pub(crate) fn origin(input: &str) -> Result<String> {
+    let invalid = "Use HTTPS or loopback HTTP with an optional /stratanote path.";
     let input = input.trim();
-    let url = Url::parse(input).map_err(|_| invalid)?;
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if !(url.scheme() == "https" || (local && url.scheme() == "http"))
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.path() != "/"
-        || input.contains(['\\', '@'])
-        || input.chars().any(char::is_whitespace)
+    // Verify the path exactly as typed, before URL parsing can collapse dot segments.
+    let address = input
+        .strip_prefix("https://")
+        .or_else(|| input.strip_prefix("http://"))
+        .ok_or(invalid)?;
+    let (host, prefix) = match address.split_once('/') {
+        None => (address, ""),
+        Some((host, "")) => (host, ""),
+        Some((host, "stratanote" | "stratanote/")) => (host, "/stratanote"),
+        _ => return Err(invalid.into()),
+    };
+    if host.is_empty()
+        || host.contains(['\\', '@', '?', '#', '%'])
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(invalid.into());
     }
-    Ok(url)
-}
-
-pub(super) fn origin(input: &str) -> Result<String> {
-    let url = server(input)?;
-    if url.fragment().is_some() {
-        return Err("Enter just the server address.".into());
+    let url = Url::parse(input).map_err(|_| invalid)?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.host().is_none() || (url.scheme() == "http" && !local) {
+        return Err(invalid.into());
     }
-    Ok(url.origin().ascii_serialization())
+    Ok(url.origin().ascii_serialization() + prefix)
 }
 
 pub(super) fn invitation(input: &str) -> Result<(String, String)> {
-    let url = server(input)?;
-    let code = url
-        .fragment()
-        .and_then(|s| s.strip_prefix("invite="))
+    let (endpoint, code) = input
+        .trim()
+        .split_once("#invite=")
+        .filter(|(base, _)| !base.ends_with(char::is_whitespace))
         .ok_or("Enter a shared note invitation link.")?;
-    Ok((url.origin().ascii_serialization(), key(code)?))
+    Ok((origin(endpoint)?, key(code)?))
 }
 
 pub(super) fn client() -> Result<Client> {
@@ -147,68 +148,20 @@ pub(super) fn scan() -> Result<Option<String>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "Invalid image.")?;
-    reader.limits(image_limits());
+    reader.limits(crate::platform::image_limits());
     let decoded = reader
         .decode()
         .map_err(|_| "Choose a smaller PNG, JPEG or WebP image.")?;
     scan_image(decoded).map(Some)
 }
 
-fn image_limits() -> image::Limits {
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits
-}
-
 pub(super) fn clipboard() -> Result<String> {
-    use windows_sys::Win32::System::{
-        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
-        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-    };
-    const CF_DIB: u32 = 8;
-    // The clipboard owns this allocation. Copy only the bounded DIB while
-    // locked, then release the clipboard before any decoding or network I/O.
-    let bytes = unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("Clipboard busy. Try again.".into());
-        }
-        let handle = GetClipboardData(CF_DIB);
-        let size = if handle.is_null() {
-            0
-        } else {
-            GlobalSize(handle)
-        };
-        let mut bytes = Vec::new();
-        if (1..=128 * 1024 * 1024).contains(&size) {
-            let pointer = GlobalLock(handle).cast::<u8>();
-            if !pointer.is_null() {
-                bytes.extend_from_slice(std::slice::from_raw_parts(pointer, size));
-                GlobalUnlock(handle);
-            }
-        }
-        CloseClipboard();
-        bytes
-    };
-    if bytes.is_empty() {
-        return Err("Copy a QR image or use Scan QR image.".into());
-    }
-    decode_bitmap(&bytes)
+    scan_image(crate::platform::clipboard_bitmap()?.ok_or("Copy a QR image or use Scan QR image.")?)
 }
 
+#[cfg(test)]
 pub(super) fn decode_bitmap(bytes: &[u8]) -> Result<String> {
-    use image::{codecs::bmp::BmpDecoder, ImageDecoder};
-    let invalid = "Choose a smaller clipboard image.";
-    let mut decoder = BmpDecoder::new_without_file_header(std::io::Cursor::new(bytes))
-        .map_err(|_| "Cannot read this clipboard image.")?;
-    let limits = image_limits();
-    if decoder.total_bytes() > limits.max_alloc.unwrap_or_default() {
-        return Err(invalid.into());
-    }
-    decoder.set_limits(limits).map_err(|_| invalid)?;
-    let image = image::DynamicImage::from_decoder(decoder).map_err(|_| invalid)?;
-    scan_image(image)
+    scan_image(crate::platform::decode_bitmap(bytes)?)
 }
 
 fn scan_image(decoded: image::DynamicImage) -> Result<String> {
