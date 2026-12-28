@@ -18,6 +18,27 @@ if (!('StratanoteNativeTest' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
+public static class NotePhotoDrop {
+ [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags,UIntPtr size);
+ [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
+ [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
+ [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr handle);
+ [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr w,uint msg,IntPtr wp,IntPtr lp);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w,out uint id);
+ public static void Send(IntPtr window,int pid,int x,int y,string path) {
+    uint id;
+    if(GetWindowThreadProcessId(window,out id)==0 || id!=pid) throw new Exception("Invalid test window");
+    var names=Encoding.Unicode.GetBytes(path+"\0\0");
+    var h=GlobalAlloc(66,(UIntPtr)(20+names.Length));
+    var ptr=GlobalLock(h);
+    if(ptr==IntPtr.Zero) throw new Exception("Allocation failed");
+    Marshal.Copy(new int[]{20,x,y,0,1},0,ptr,5);
+    Marshal.Copy(names,0,IntPtr.Add(ptr,20),names.Length);
+    GlobalUnlock(h);
+    if(!PostMessageW(window,0x233,h,IntPtr.Zero)){GlobalFree(h);throw new Exception("Cannot post drop");}
+ }
+}
 public static class StratanoteNativeTest {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
@@ -55,6 +76,20 @@ function Send-NoteClick([int]$X, [int]$Y) {
         $point = [int][Math]::Round($X * $scale) -bor ([int][Math]::Round($Y * $scale) -shl 16)
         [StratanoteNativeTest]::Send($window, $app.Id, 0x201, 1, $point)
         [StratanoteNativeTest]::Send($window, $app.Id, 0x202, 0, $point)
+    } finally {
+        [void][StratanoteNativeTest]::SetThreadDpiAwarenessContext($prior)
+    }
+}
+function Send-NoteDrag([int]$X,[int]$Y,[int]$EndX,[int]$EndY,[switch]$Cancel) {
+    $prior = [StratanoteNativeTest]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    try {
+        $scale = [StratanoteNativeTest]::GetDpiForWindow($window) / 96.0
+        $from = [int][Math]::Round($X * $scale) -bor ([int][Math]::Round($Y * $scale) -shl 16)
+        $to = [int][Math]::Round($EndX * $scale) -bor ([int][Math]::Round($EndY * $scale) -shl 16)
+        [StratanoteNativeTest]::Send($window,$app.Id,0x201,1,$from)
+        [StratanoteNativeTest]::Send($window,$app.Id,0x200,1,$to)
+        if ($Cancel) { Send-NoteKey 27 }
+        [StratanoteNativeTest]::Send($window,$app.Id,0x202,0,$to)
     } finally {
         [void][StratanoteNativeTest]::SetThreadDpiAwarenessContext($prior)
     }
@@ -157,6 +192,87 @@ Invoke-NoteCase 'edit' {
         Send-NoteKey 13
         Send-NoteText 'Created here'
         Assert-Note 'create and edit' (Join-Path $vault 'New test note.md') 'Created here'
+    }
+}
+Invoke-NoteCase 'projects' {
+    $projects = Join-Path $profileDir 'StratanoteTestConfig\Documents\Stratanote Projects'
+    $first = Join-Path $projects 'Atlas\Untitled.md'
+    $second = Join-Path $projects 'Research\Untitled.md'
+    Invoke-TestWindow {
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' saved'
+        Send-NoteClick 95 19
+        Send-NoteKey 13
+        Send-NoteText 'Atlas'
+        Send-NoteKey 13
+        Send-NoteText 'First project'
+        Assert-Note 'old notebook flushed before switching' $homeNote 'First line saved'
+        Assert-Note 'private project starts ready to type' $first 'First project'
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' edit'
+        Send-NoteKey 80 -Ctrl -Shift
+        Send-NoteKey 13
+        Send-NoteText 'Research'
+        Send-NoteKey 13
+        Send-NoteText 'Second project'
+        Assert-Note 'separate project with same note name' $second 'Second project'
+        Assert-Note 'edits stay with prior project' $first 'First project edit'
+    }
+    Invoke-TestWindow {
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' reopened'
+        Assert-Note 'last private project survives restart' $second 'Second project reopened'
+        Send-NoteKey 80 -Ctrl -Shift
+        1..3 | ForEach-Object { Send-NoteKey 9 }
+        Send-NoteKey 13
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' returned'
+        Assert-Note 'recent projects reopen independently' $first 'First project edit returned'
+        Assert-Note 'return kept other project intact' $second 'Second project reopened'
+    } -Scene project-resume
+}
+Invoke-NoteCase 'drop-photo' {
+    $icon = (Resolve-Path -LiteralPath (Join-Path $root 'src-tauri/icons/icon.png')).Path
+    Invoke-TestWindow {
+        $scale = [StratanoteNativeTest]::GetDpiForWindow($window) / 96.0
+        [NotePhotoDrop]::Send($window, $app.Id, 800*$scale, 142*$scale, $icon)
+        Wait-NoteState 'Windows file drop imported' { [IO.File]::ReadAllText($homeNote).StartsWith('![Photo]') }
+        $imported = [IO.File]::ReadAllText($homeNote)
+        Send-NoteDrag 800 225 983 225
+        Wait-NoteState 'dropped image moved' { [IO.File]::ReadAllText($homeNote) -ne $imported }
+        Send-NoteKey 90 -Ctrl
+        Assert-Note 'undo dropped photo move' $homeNote $imported
+        Send-NoteKey 90 -Ctrl
+        Assert-Note 'undo Windows photo drop' $homeNote 'First line'
+    }
+}
+Invoke-NoteCase 'move-photo' {
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $root 'src-tauri\icons\icon.png'))
+    $src = '![Photo](data:image/png;base64,' + [Convert]::ToBase64String($bytes) + ')'
+    $before = $src + "`nOriginal text"
+    [IO.File]::WriteAllText($homeNote,$before)
+    Invoke-TestWindow {
+        Send-NoteDrag 540 200 810 200 -Cancel
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'Escape cancels an image drag' $homeNote $before
+        Send-NoteDrag 540 200 810 200
+        Send-NoteKey 83 -Ctrl
+        Wait-NoteState 'photo moved horizontally' { [IO.File]::ReadAllText($homeNote).Contains('stratanote-x:') }
+        Write-Output 'PASS drag the preview sideways'
+        Send-NoteKey 90 -Ctrl
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'undo photo placement in one step' $homeNote $before
+        Start-Sleep -Milliseconds 100
+        Send-NoteDrag 540 200 730 475
+        Send-NoteKey 83 -Ctrl
+        Wait-NoteState 'photo moved below prose' { [IO.File]::ReadAllText($homeNote).StartsWith("Original text`n") }
+        Write-Output 'PASS move a photo below text'
+    }
+    $saved = [IO.File]::ReadAllText($homeNote)
+    if (($saved.Split([string[]]@('![Photo]'),[StringSplitOptions]::None)).Length -ne 2) {throw 'Image was duplicated or lost'}
+    Invoke-TestWindow {
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'position survives restart' $homeNote $saved
     }
 }
 Invoke-NoteCase 'link-picker' {

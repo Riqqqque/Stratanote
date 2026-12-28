@@ -178,6 +178,10 @@ impl Editor {
         paths: &[String],
     ) {
         self.ensure_loaded();
+        self.readonly = readonly;
+        if self.pane != r || self.source != source || readonly {
+            self.photo_drag = None;
+        }
         self.pane = r;
         if r.w < 1. || r.h < 1. {
             return;
@@ -194,6 +198,7 @@ impl Editor {
             for _ in 0..4 {
                 let width = (r.w - gutter - 60.).clamp(1., 730.);
                 let x = r.x + (r.w - gutter - width) * 0.5;
+                self.column_left = x;
                 self.extent = self.arrange(c, r, title, focused && !readonly, source, width, x);
                 let desired_gutter = if self.extent > 0. { 8. } else { 0. };
                 if gutter != desired_gutter {
@@ -301,6 +306,7 @@ impl Editor {
         } else {
             self.menu.rect = Rect::default()
         }
+        self.paint_photo_drag(c, t);
         c.pop()
     }
     fn paint_menu(&mut self, c: &Canvas, t: Theme) {
@@ -393,7 +399,7 @@ struct Row {
 }
 
 pub(super) struct Layout {
-    photo: Option<photos::Preview>,
+    pub(super) photo: Option<std::sync::Arc<photos::Preview>>,
     photo_line: bool,
     markup: Markup,
     source: bool,
@@ -576,7 +582,7 @@ impl Layout {
         let photo = if source {
             None
         } else {
-            photos::Preview::load(root, text)
+            photos::Preview::load(root, text).map(std::sync::Arc::new)
         };
         let (w, h) = photo
             .as_ref()
@@ -589,7 +595,11 @@ impl Layout {
             markup: Markup::default(),
             edit: false,
             source,
-            inset: 0.,
+            inset: if source {
+                0.
+            } else {
+                (width - w).max(0.) * photos::offset(text)
+            },
             pad: 0.,
             row_height: h.max(26.) + 16.,
             clusters: vec![Cluster {
@@ -773,7 +783,7 @@ impl Layout {
                 );
             }
             let painted = self.photo.as_ref().is_some_and(|image| {
-                let (w, h) = image.fit(rect.w);
+                let (w, h) = image.fit(rect.w + self.inset);
                 image.paint(c, Rect::new(rect.x, mid - h * 0.5, w, h))
             });
             if !painted {

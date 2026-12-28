@@ -226,6 +226,44 @@ fn offline_worker_journals_before_ack_and_refuses_stale_conflict_decisions() {
 }
 
 #[test]
+fn projects_pause_before_returning_to_local_notes_and_keep_shared_drafts() {
+    use crate::panel::{Command, Event, Fields};
+    let store = temporary_store();
+    store.commit(&session("original")).unwrap();
+    let (out, events) = crate::panel::Out::channel();
+    let mut w = super::Worker::with_store(out, Store(store.0.clone())).unwrap();
+    w.announce();
+    w.command(Command::Edit(
+        PATH.into(),
+        "original".into(),
+        "offline".into(),
+    ))
+    .unwrap();
+    w.command(Command::Action("browse_projects".into(), Fields::new()))
+        .unwrap();
+    let mut local = false;
+    let mut opened = false;
+    for event in events.try_iter() {
+        match event {
+            Event::Local => local = true,
+            Event::BrowseProjects => {
+                assert!(local);
+                opened = true
+            }
+            _ => {}
+        }
+    }
+    assert!(opened && !w.active && w.due.is_none());
+    let persisted = store.load().unwrap().unwrap();
+    assert!(persisted.cache.paused);
+    assert_eq!(persisted.visible()[PATH], "offline");
+    drop(w);
+    store.clear().unwrap();
+    fs::remove_file(store.0.join("shared.lock")).unwrap();
+    fs::remove_dir(store.0).unwrap();
+}
+
+#[test]
 fn new_shared_notes_skip_deleted_names_and_check_the_owner() {
     let vault = serde_json::json!({"id":"owner-id","kind":"owner","notes":[
         {"path":"Untitled.md","text":null},

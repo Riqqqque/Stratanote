@@ -3,6 +3,7 @@
 //! needs shaping, and each note retains its own selection and scroll position.
 mod layout;
 mod markdown;
+mod placement;
 use crate::draw::{Canvas, Rect, Theme};
 use crate::photos;
 use layout::{Layout, ScreenRow};
@@ -217,6 +218,9 @@ pub struct Editor {
     thumb: Rect,
     thumb_drag: Option<f32>,
     dragging: bool,
+    photo_drag: Option<placement::PhotoDrag>,
+    column_left: f32,
+    readonly: bool,
     hover: Option<(f32, f32)>,
     rows: Vec<ScreenRow>,
     frame: Option<layout::Frame>,
@@ -380,6 +384,7 @@ impl Editor {
         }
     }
     fn apply(&mut self, range: Range<usize>, input: &str, selection: Selection) {
+        self.photo_drag = None;
         let first = self.index(range.start);
         let last = self.index(range.end);
         let after = range.start + input.len();
@@ -894,6 +899,7 @@ impl Editor {
     }
 
     pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool, readonly: bool) -> Action {
+        self.photo_drag = None;
         self.ensure_loaded();
         if !self.menu.options.is_empty() && !ctrl && !readonly {
             let count = self.menu.options.len();
@@ -1074,10 +1080,12 @@ impl Editor {
     }
     pub fn cursor_hand(&self, x: f32, y: f32) -> bool {
         self.menu.rect.contains(x, y)
+            || (!self.readonly && (self.photo_drag.is_some() || self.photo_at(x, y).is_some()))
             || self.task_at(x, y).is_some()
             || matches!(self.action_at(x, y), Action::Follow(_))
     }
     pub fn down(&mut self, x: f32, y: f32, shift: bool, double: bool, readonly: bool) -> Action {
+        self.cancel_drag();
         if !readonly {
             if let Some(i) = self.menu.clicked(x, y) {
                 self.menu.selected = i;
@@ -1110,6 +1118,13 @@ impl Editor {
                 if let Some(pos) = self.task_at(x, y) {
                     return self.toggle_task(pos);
                 }
+            }
+        }
+        if !shift && !readonly {
+            if let Some(drag) = self.photo_at(x, y) {
+                self.photo_drag = Some(drag);
+                self.reveal = false;
+                return Action::None;
             }
         }
         if let Some(row) = self.nearest(y) {
@@ -1147,6 +1162,10 @@ impl Editor {
         Action::None
     }
     pub fn drag(&mut self, x: f32, y: f32) {
+        if let Some(photo) = self.photo_drag.as_mut() {
+            photo.motion(x, y);
+            return;
+        }
         if let Some(offset) = self.thumb_drag {
             let travel = (self.pane.h - 8. - self.thumb.h).max(1.);
             self.scroll = ((y - self.pane.y - 4. - offset) / travel).clamp(0., 1.) * self.extent;
@@ -1166,7 +1185,8 @@ impl Editor {
             }
         }
     }
-    pub fn up(&mut self) {
+    pub fn cancel_drag(&mut self) {
+        self.photo_drag = None;
         self.dragging = false;
         self.thumb_drag = None
     }

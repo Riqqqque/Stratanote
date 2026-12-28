@@ -118,8 +118,8 @@ impl App {
                 c,
                 rect(6., h - 72., 32., 32.),
                 FolderOpen,
-                "pick",
-                "Open folder",
+                "projects",
+                "Projects · Ctrl+Shift+P",
                 false,
             )
         }
@@ -131,13 +131,13 @@ impl App {
         let t = self.theme();
         let h = self.h;
         let w = right - 45.;
-        let mid = 44. + w / 2.;
+        let tools = right - 63.;
         c.fill(rect(44., 0., w, h), t.side);
         c.fill(rect(44., 39., w, 1.), t.line);
         c.fill(rect(44., h - 42., w, 1.), t.line);
         self.button(
             c,
-            rect(mid - 30., 6., 28., 28.),
+            rect(tools, 6., 28., 28.),
             Files,
             "files",
             "Files",
@@ -145,12 +145,42 @@ impl App {
         );
         self.button(
             c,
-            rect(mid + 1., 6., 28., 28.),
+            rect(tools + 29., 6., 28., 28.),
             Search,
             "search",
             "Search",
             self.tree.search,
         );
+        let projects = rect(51., 6., (tools - 54.).min(95.), 28.);
+        if projects.w >= 86. {
+            self.labeled_button(
+                c,
+                projects,
+                FolderOpen,
+                "projects",
+                "Projects",
+                "Create or switch projects · Ctrl+Shift+P",
+            );
+        } else {
+            let visual = c.button(projects, self.hot(projects));
+            c.round(
+                visual,
+                6.,
+                if self.hot(projects) {
+                    t.selected
+                } else {
+                    t.hover
+                },
+            );
+            c.centered(visual, "Projects", 12., 600, t.strong);
+            hit(
+                &mut self.hits,
+                projects,
+                "projects",
+                "",
+                "Create or switch projects · Ctrl+Shift+P",
+            );
+        }
         let mut y = 46.;
         let mut x = right - 6.;
         if !self.ws.root.is_empty() {
@@ -358,9 +388,9 @@ impl App {
         hit(
             &mut self.hits,
             vault,
-            if self.ws.shared { "sharing" } else { "pick" },
+            "projects",
             "",
-            "Open folder",
+            "Create or switch projects · Ctrl+Shift+P",
         );
         if self.local() {
             self.button(
@@ -1046,7 +1076,7 @@ impl App {
         self.my = y;
         self.reset_caret();
         self.hover = Some(Instant::now());
-        self.drag = Drag::None;
+        self.cancel_drag();
         if let Some(d) = &mut self.dialog {
             if let Some(id) = d.down(x, y) {
                 self.submit(&id)
@@ -1083,7 +1113,7 @@ impl App {
             }
             return;
         }
-        if self.layout.editor.contains(x, y) {
+        if !right && self.layout.editor.contains(x, y) {
             self.focus = Focus::Editor;
             self.graph.blur();
             self.drag = Drag::Editor;
@@ -1144,11 +1174,23 @@ impl App {
             || self.hit().is_some()
             || self.layout.editor.contains(x, y)
     }
+    pub fn cancel_drag(&mut self) {
+        if self.drag == Drag::Editor {
+            if let Some(e) = self.editors.get_mut(&self.active) {
+                e.cancel_drag()
+            }
+        }
+        if self.drag == Drag::Graph {
+            self.graph.blur()
+        }
+        self.drag = Drag::None;
+    }
     pub fn up(&mut self, x: f32, y: f32) {
         match self.drag {
             Drag::Editor => {
                 if let Some(e) = self.editors.get_mut(&self.active) {
-                    e.up()
+                    let action = e.up(x, y, self.ws.readonly);
+                    self.editor_action(action)
                 }
             }
             Drag::Graph => {

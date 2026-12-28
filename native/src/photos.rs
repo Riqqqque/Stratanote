@@ -8,10 +8,10 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
     fs::{self, File, OpenOptions},
     io::{Cursor, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const IMPORT_LIMIT: usize = 24 * 1024 * 1024;
@@ -150,7 +150,10 @@ fn folder(root: &str, create: bool) -> Result<(PathBuf, File, File), String> {
 }
 
 pub fn markdown(root: &str, note: &str, image: DynamicImage) -> Result<String, String> {
-    let (kind, packed) = pack(image)?;
+    store(root, note, pack(image)?)
+}
+
+fn store(root: &str, note: &str, (kind, packed): (&str, Vec<u8>)) -> Result<String, String> {
     if root.is_empty() {
         return Ok(format!(
             "![Photo](data:image/{kind};base64,{})",
@@ -184,9 +187,80 @@ pub fn markdown(root: &str, note: &str, image: DynamicImage) -> Result<String, S
     Ok(format!("![Photo]({prefix}Attachments/{name})"))
 }
 
+// The optional image title is valid CommonMark. Outside Stratanote the
+// photo still renders even when the viewer ignores the horizontal position.
+fn parts(text: &str) -> Option<(&str, u16)> {
+    let body = text.trim_end().strip_suffix(')')?;
+    if !body.trim_start().starts_with("![") {
+        return None;
+    }
+    if let Some((image, value)) = body.rsplit_once(" \"stratanote-x:") {
+        let offset = value.strip_suffix('"')?.parse::<u16>().ok()?;
+        return (offset <= 10000).then_some((image, offset));
+    }
+    Some((body, 0))
+}
+
 fn target(text: &str) -> Option<&str> {
-    let (_, url) = text.trim_start().strip_prefix("![")?.split_once("](")?;
-    url.trim_end().strip_suffix(')')
+    let (body, _) = parts(text)?;
+    let (_, url) = body.trim_start().strip_prefix("![")?.split_once("](")?;
+    Some(url)
+}
+
+pub fn offset(text: &str) -> f32 {
+    parts(text).map_or(0., |(_, x)| f32::from(x) / 10000.)
+}
+
+pub fn positioned(text: &str, fraction: f32) -> String {
+    let Some((body, _)) = parts(text) else {
+        return text.into();
+    };
+    let tail = &text[text.trim_end().len()..];
+    let x = (fraction.clamp(0., 1.) * 10000.).round() as u16;
+    if x == 0 {
+        format!("{body}){tail}")
+    } else {
+        format!("{body} \"stratanote-x:{x}\"){tail}")
+    }
+}
+
+/// Decode one at a time and validate the whole drop before writing assets.
+/// The note itself is changed only once, after all imports succeed.
+pub fn import_drop(
+    root: &str,
+    note: &str,
+    paths: &[PathBuf],
+    column: f32,
+    x: f32,
+) -> Result<String, String> {
+    let mut prepared = Vec::new();
+    let mut total = 0;
+    for path in paths {
+        let image = decode(&read_bounded(regular(path, false)?, IMPORT_LIMIT)?)?;
+        let packed = pack(image)?;
+        total += packed.1.len().div_ceil(3) * 4 + 128;
+        if total > 16 * 1024 * 1024 {
+            return Err("Drop these photos in smaller groups.".into());
+        }
+        let (w, h) = preview_reader(&packed.1)
+            .and_then(|r| r.into_dimensions().ok())
+            .ok_or(INVALID)?;
+        let width = fitted(w, h, column).0;
+        let fraction = if column - width > 1. {
+            (x - width * 0.5) / (column - width)
+        } else {
+            0.
+        };
+        prepared.push((packed, fraction));
+    }
+    let mut result = String::new();
+    for (packed, fraction) in prepared {
+        if !result.is_empty() {
+            result.push('\n')
+        }
+        result.push_str(&positioned(&store(root, note, packed)?, fraction));
+    }
+    Ok(result)
 }
 
 fn attachment(url: &str) -> Option<&str> {
@@ -230,7 +304,7 @@ pub fn share_copy(root: &str, text: &str) -> Result<String, String> {
             .and_then(|reader| reader.decode().ok())
             .ok_or("An attached photo cannot be opened. Replace it before sharing.")?;
         copy.push_str(&text[last..range.start]);
-        copy.push_str(&markdown("", "", image)?);
+        copy.push_str(&positioned(&markdown("", "", image)?, offset(line)));
         if copy.len().saturating_sub(range.end) > 16 * 1024 * 1024 {
             return Err("These photos are too large to share in one note.".into());
         }
@@ -269,7 +343,7 @@ pub struct Preview {
     key: u64,
     width: u32,
     height: u32,
-    failed: Cell<bool>,
+    failed: AtomicBool,
 }
 
 fn preview_reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
@@ -284,6 +358,17 @@ fn preview_reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
     limits.max_alloc = Some(16 * 1024 * 1024);
     reader.limits(limits);
     Some(reader)
+}
+
+fn fitted(w: u32, h: u32, column: f32) -> (f32, f32) {
+    // Leave horizontal travel even for panoramas in a split editor.
+    let available = if column >= 120. {
+        column * 0.85
+    } else {
+        column
+    };
+    let scale = (available / w as f32).min(340. / h as f32).min(1.);
+    (w as f32 * scale, h as f32 * scale)
 }
 
 impl Preview {
@@ -319,24 +404,21 @@ impl Preview {
             key,
             width,
             height,
-            failed: Cell::new(false),
+            failed: AtomicBool::new(false),
         })
     }
 
     pub fn fit(&self, width: f32) -> (f32, f32) {
-        let scale = (width / self.width as f32)
-            .min(340. / self.height as f32)
-            .min(1.);
-        (self.width as f32 * scale, self.height as f32 * scale)
+        fitted(self.width, self.height, width)
     }
 
     pub fn paint(&self, c: &Canvas, rect: Rect) -> bool {
-        if !self.failed.get() {
+        if !self.failed.load(Ordering::Relaxed) {
             c.bitmap(rect, self.key, self.width, self.height, || {
                 let Some(image) =
                     preview_reader(&self.packed).and_then(|reader| reader.decode().ok())
                 else {
-                    self.failed.set(true);
+                    self.failed.store(true, Ordering::Relaxed);
                     return vec![];
                 };
                 let mut pixels = image.into_rgba8().into_raw();
@@ -350,7 +432,7 @@ impl Preview {
                 pixels
             });
         }
-        !self.failed.get()
+        !self.failed.load(Ordering::Relaxed)
     }
 }
 
@@ -374,8 +456,16 @@ mod tests {
         let image = DynamicImage::new_rgb8(31, 17);
         let line = markdown(root, "Trip/Day.md", image.clone()).unwrap();
         assert!(line.starts_with("![Photo](../Attachments/"));
+        let positioned_line = positioned(&line, 0.375);
+        assert_eq!(positioned(&positioned_line, 0.), line);
+        assert_eq!(offset(&positioned_line), 0.375);
+        let shared = share_copy(root, &positioned_line).unwrap();
+        assert_eq!(offset(&shared), 0.375);
+        assert!(shared.starts_with("![Photo](data:image/png;base64,"));
+        assert!(Preview::load("", &shared).is_some());
         assert!(Preview::load("", &line).is_none());
         let preview = Preview::load(root, &line).unwrap();
+        assert!(fitted(960, 160, 730.).0 < 700.);
         assert_eq!(preview.fit(31.), (31., 17.));
         assert_eq!(preview.fit(15.5), (15.5, 8.5));
         assert_eq!(markdown(root, "Trip/Day.md", image.clone()).unwrap(), line);

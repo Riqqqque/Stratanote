@@ -1,5 +1,6 @@
 mod commands;
 mod composition;
+mod projects;
 mod services;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ struct Preferences {
     auto: bool,
     active: Fields,
     backups: Fields,
+    projects: Vec<String>,
 }
 impl Preferences {
     fn load() -> Self {
@@ -85,6 +87,8 @@ enum Form {
     Rename(String, String),
     Remove(String, String),
     Options(String),
+    Projects(Vec<String>),
+    CreateProject,
     Recover,
     Trash,
     Switch(Vec<String>),
@@ -178,7 +182,11 @@ impl App {
             ..Default::default()
         };
         if scene != "welcome" {
-            if let Err(e) = a.select(if test { "test" } else { "last" }) {
+            if let Err(e) = a.select(if test && scene != "project-resume" {
+                "test"
+            } else {
+                "last"
+            }) {
                 a.error(e)
             }
         }
@@ -208,7 +216,10 @@ impl App {
                 a.action(cmd, "")
             }
         } else {
-            if crate::sharing::enabled() {
+            let managed = std::path::Path::new(&a.ws.root)
+                .parent()
+                .is_some_and(|p| storage::collection(p).unwrap_or(true));
+            if !managed && crate::sharing::enabled() {
                 if let Err(e) = a.ensure_worker(Service::Sharing) {
                     a.error(e)
                 }
@@ -243,26 +254,44 @@ impl App {
         times.sort_by(f64::total_cmp);
         format!("search median/p95 {:.3}/{:.3}", times[50], times[95])
     }
-    fn select(&mut self, mode: &str) -> Result<()> {
+    fn ready_to_switch(&mut self) -> Result<bool> {
         if !self.flush() {
-            return Ok(());
+            return Ok(false);
         }
         if !self.pending.is_empty() || self.workers.values().any(|w| w.busy) {
             return Err("Wait for the current operation to finish.".into());
         }
+        Ok(true)
+    }
+    fn select(&mut self, mode: &str) -> Result<()> {
+        if !self.ready_to_switch()? {
+            return Ok(());
+        }
         if let Some(ws) = Workspace::open(mode, &self.prefs.active)? {
-            self.reset(ws);
-            if self.flush()
-                && !self.ws.partial
-                && self.scene.is_empty()
-                && crate::sync::enabled(&self.ws.root)
-            {
-                self.ensure_worker(Service::Sync)?;
-            }
+            self.activate_workspace(ws)?;
+        }
+        Ok(())
+    }
+    fn activate_workspace(&mut self, ws: Workspace) -> Result<()> {
+        self.reset(ws);
+        self.remember_project();
+        if self.flush()
+            && !self.ws.partial
+            && self.scene.is_empty()
+            && crate::sync::enabled(&self.ws.root)
+        {
+            self.ensure_worker(Service::Sync)?;
         }
         Ok(())
     }
     fn reset(&mut self, ws: Workspace) {
+        self.cancel_drag();
+        if !matches!(self.form, Form::Service(Service::Sharing)) {
+            self.dismiss();
+        }
+        let _ = self.send(Service::Sync, Command::FinishSync);
+        self.layout = Layout::default();
+        self.hits.clear();
         self.workers.remove(&Service::Backup);
         self.workers.remove(&Service::Sync);
         self.tabs.clear();
@@ -510,7 +539,7 @@ impl App {
     pub fn focus_window(&mut self, on: bool) {
         self.focused = on;
         if !on {
-            self.drag = Drag::None;
+            self.cancel_drag();
             self.hover = None;
             if self.save_due.is_some() {
                 self.flush();
@@ -545,9 +574,18 @@ impl App {
                     && !self.active.is_empty()
                     && !self.ws.readonly))
     }
+    fn dragging_photo(&self) -> bool {
+        self.drag == Drag::Editor
+            && self
+                .editors
+                .get(&self.active)
+                .is_some_and(Editor::photo_dragging)
+    }
     pub fn interval(&self) -> Option<u32> {
         if self.animate() {
             Some(10)
+        } else if !self.hidden && self.dragging_photo() {
+            Some(25)
         } else if self.save_due.is_some()
             || self.updater.running()
             || self.workers.values().any(|w| w.busy)
@@ -570,6 +608,12 @@ impl App {
         let mut redraw = self.animate();
         if redraw {
             self.graph.tick()
+        }
+        if !self.hidden && self.dragging_photo() {
+            redraw |= self
+                .editors
+                .get_mut(&self.active)
+                .is_some_and(Editor::auto_scroll_photo);
         }
         if self.save_due.is_some_and(|t| Instant::now() >= t) {
             self.flush();

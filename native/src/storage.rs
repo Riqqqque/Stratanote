@@ -108,7 +108,7 @@ fn inspect(path: &Path, directory: bool) -> Result<bool> {
     }
 }
 
-fn valid_part(part: &str) -> bool {
+pub(crate) fn valid_part(part: &str) -> bool {
     let base = part
         .split('.')
         .next()
@@ -135,7 +135,53 @@ pub(crate) fn valid_note_name(relative: &str) -> bool {
     relative.to_ascii_lowercase().ends_with(".md") && relative.split('/').all(valid_part)
 }
 
+// A collection is a boundary, never a notebook. Opening a higher folder
+// must not include these projects in its graph, backup, or sync snapshot.
+pub(crate) const COLLECTION: &str = "Stratanote Projects";
+const COLLECTION_MARK: &str = ".stratanote-projects";
+pub(crate) fn collection(path: &Path) -> Result<bool> {
+    inspect(&path.join(COLLECTION_MARK), false)
+}
+
+pub(crate) fn new_project(documents: &Path, name: &str) -> Result<PathBuf> {
+    if !valid_part(name) || name.trim() != name {
+        return Err("Enter a project name without slashes or reserved Windows characters.".into());
+    }
+    let group = documents.join(COLLECTION);
+    match fs::create_dir(&group) {
+        Ok(()) => create(
+            &group.join(COLLECTION_MARK),
+            "Stratanote project collection\n",
+        )?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            if !inspect(&group, true)? || !collection(&group)? {
+                return Err(
+                    "Stratanote Projects is already in use. Open a separate empty folder instead."
+                        .into(),
+                );
+            }
+        }
+        Err(e) => return Err(error(e)),
+    }
+    if fs::canonicalize(&group).map_err(error)? != group {
+        return Err("Project location changed.".into());
+    }
+    let project = group.join(name);
+    fs::create_dir(&project).map_err(|e| {
+        if e.kind() == ErrorKind::AlreadyExists {
+            "A project with that name already exists. Choose another name or open it from Projects."
+                .to_owned()
+        } else {
+            error(e)
+        }
+    })?;
+    Ok(project)
+}
+
 fn note_path(root: &Path, relative: &str, create: bool) -> Result<PathBuf> {
+    if collection(root)? {
+        return Err("Open an individual project first.".into());
+    }
     if !valid_note_name(relative) {
         return Err(format!("Invalid note path: {relative}"));
     }
@@ -147,6 +193,9 @@ fn note_path(root: &Path, relative: &str, create: bool) -> Result<PathBuf> {
             if !inspect(&path, true)? && create {
                 fs::create_dir(&path).map_err(error)?;
             }
+            if collection(&path)? {
+                return Err("Choose a path inside this notebook.".into());
+            }
         } else {
             inspect(&path, false)?;
         }
@@ -155,6 +204,9 @@ fn note_path(root: &Path, relative: &str, create: bool) -> Result<PathBuf> {
 }
 
 fn walk_markdown(root: &Path, mut visit: impl FnMut(String, PathBuf) -> Result<()>) -> Result<()> {
+    if collection(root)? {
+        return Err("Open an individual project first.".into());
+    }
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).map_err(error)? {
@@ -170,7 +222,9 @@ fn walk_markdown(root: &Path, mut visit: impl FnMut(String, PathBuf) -> Result<(
                 continue;
             }
             if m.is_dir() {
-                dirs.push(path);
+                if !collection(&path)? {
+                    dirs.push(path);
+                }
             } else if m.is_file() && name.to_ascii_lowercase().ends_with(".md") {
                 let relative = path
                     .strip_prefix(root)
@@ -808,7 +862,7 @@ impl Vault {
         self.bind(fresh_folder(documents)?, true)
     }
 
-    fn bind(&self, selected: PathBuf, remember: bool) -> Result<String> {
+    pub(crate) fn bind(&self, selected: PathBuf, remember: bool) -> Result<String> {
         let root = fs::canonicalize(selected).map_err(error)?;
         if !inspect(&root, true)? {
             return Err("Folder is missing".into());
@@ -817,20 +871,27 @@ impl Vault {
             .to_str()
             .ok_or("Folder path must be Unicode")?
             .to_string();
+        if collection(&root)? {
+            return Err("Choose one project inside this folder.".into());
+        }
         let mut current = self.0.lock().map_err(|_| "Vault lock unavailable")?;
         recover_interrupted(&root)?;
         if remember {
-            let config = config_dir()?;
-            let last = config.join("last-folder.txt");
-            fs::create_dir_all(&config).map_err(error)?;
-            let tmp = staged(&last, &name)?;
-            if let Err(e) = fs::rename(&tmp, &last) {
-                let _ = fs::remove_file(tmp);
-                return Err(error(e));
-            }
+            Self::remember(&name)?;
         }
         *current = Some(root);
         Ok(name)
+    }
+    pub(crate) fn remember(name: &str) -> Result<()> {
+        let config = config_dir()?;
+        let last = config.join("last-folder.txt");
+        fs::create_dir_all(&config).map_err(error)?;
+        let tmp = staged(&last, &name)?;
+        if let Err(e) = fs::rename(&tmp, &last) {
+            let _ = fs::remove_file(tmp);
+            return Err(error(e));
+        }
+        Ok(())
     }
 
     pub fn apply(&self, changes: Vec<Change>) -> Result<()> {
@@ -1051,6 +1112,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn project_collection_excludes_descendants_from_parent_reads_writes_and_sync() {
+        let docs = Fixture::new();
+        for name in ["", "..", ".hidden", "Bad/Name", "C:bad", "CON", "project."] {
+            assert!(new_project(&docs.0, name).is_err());
+        }
+        let a = new_project(&docs.0, "Atlas").unwrap();
+        let b = new_project(&docs.0, "Journal").unwrap();
+        assert!(new_project(&docs.0, "Atlas").is_err());
+        for p in [&a, &b] {
+            fs::write(p.join("Plan.md"), p.to_str().unwrap()).unwrap();
+        }
+        let outside = Vault::pinned(docs.0.to_str().unwrap()).unwrap();
+        let inside = Vault::pinned(a.to_str().unwrap()).unwrap();
+        assert_eq!(inside.snapshot().unwrap().len(), 1);
+        assert!(outside.catalog().unwrap().is_empty());
+        assert!(outside.snapshot().unwrap().is_empty());
+        let path = format!("{COLLECTION}/Atlas/Plan.md");
+        assert!(outside.read_note(&path).is_err());
+        assert!(outside
+            .apply(vec![change(&path, None, Some("cross project"))])
+            .is_err());
+        assert!(Vault::default()
+            .bind(docs.0.join(COLLECTION), false)
+            .is_err());
+        assert_eq!(
+            fs::read_to_string(a.join("Plan.md")).unwrap(),
+            a.to_str().unwrap()
+        );
+        fs::rename(docs.0.join(COLLECTION), docs.0.join("Renamed")).unwrap();
+        assert!(outside.snapshot().unwrap().is_empty());
+        fs::create_dir(docs.0.join(COLLECTION)).unwrap();
+        assert!(new_project(&docs.0, "Existing folder").is_err());
+    }
     #[test]
     fn first_note_folder_is_exclusive_and_never_adopts_existing_content() {
         let documents = Fixture::new();

@@ -143,6 +143,18 @@ impl Workspace {
             };
             root
         };
+        Self::load(root, vault, last).map(Some)
+    }
+    pub(crate) fn reopen(root: &str, last: &BTreeMap<String, String>) -> Result<Self> {
+        let vault = Vault::pinned(root)?;
+        let path = vault.root()?;
+        let actual = vault.bind(path, false)?;
+        if actual != root {
+            return Err("Folder changed. Choose the folder again.".into());
+        }
+        Self::load(actual, vault, last)
+    }
+    fn load(root: String, vault: Vault, last: &BTreeMap<String, String>) -> Result<Self> {
         let mut ws = Self {
             root,
             vault,
@@ -162,7 +174,7 @@ impl Workspace {
                         ws.index.set_owned(p, text);
                         ws.partial = true;
                         ws.scan = Some(Scan::start(ws.root.clone()));
-                        return Ok(Some(ws));
+                        return Ok(ws);
                     }
                 }
             }
@@ -180,7 +192,7 @@ impl Workspace {
         if !ws.dirty.is_empty() {
             ws.rebuild()
         }
-        Ok(Some(ws))
+        Ok(ws)
     }
     pub fn progress(&self) -> Option<usize> {
         self.scan.as_ref().map(|s| s.count.load(Ordering::Relaxed))

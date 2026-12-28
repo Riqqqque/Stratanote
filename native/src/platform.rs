@@ -15,6 +15,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::*,
         Input::{Ime::*, KeyboardAndMouse::*},
+        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP},
         WindowsAndMessaging::*,
     },
 };
@@ -182,6 +183,63 @@ pub fn wake() {
         }
     })
 }
+// The shell owns the HDROP until this handler releases it. Copy the paths
+// before opening files, including when an item is rejected.
+struct FileDrop(HDROP);
+impl Drop for FileDrop {
+    fn drop(&mut self) {
+        unsafe {
+            DragFinish(self.0);
+        }
+    }
+}
+impl FileDrop {
+    fn paths(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        use std::os::windows::ffi::OsStringExt;
+        let count = unsafe { DragQueryFileW(self.0, u32::MAX, null_mut(), 0) };
+        if !(1..=16).contains(&count) {
+            return Err("Drop up to 16 photos at once.".into());
+        }
+        let mut paths = Vec::new();
+        for i in 0..count {
+            let n = unsafe { DragQueryFileW(self.0, i, null_mut(), 0) };
+            if n == 0 || n > 32767 {
+                return Err("Could not read the dropped file name.".into());
+            }
+            let mut buf = vec![0u16; n as usize + 1];
+            if unsafe { DragQueryFileW(self.0, i, buf.as_mut_ptr(), n + 1) } != n {
+                return Err("Could not read the dropped file name.".into());
+            }
+            paths.push(std::ffi::OsString::from_wide(&buf[..n as usize]).into());
+        }
+        Ok(paths)
+    }
+}
+#[cfg(test)]
+#[test]
+fn native_shell_drop_returns_unicode_paths_in_order_and_client_position() {
+    let names = "C:\\Pictures\\α.png\0C:\\Folder B\\shot.jpg\0\0"
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    unsafe {
+        // DROPFILES has five 32-bit fields followed by the UTF-16 path list.
+        let handle = GlobalAlloc(GMEM_MOVEABLE, 20 + names.len() * 2);
+        assert!(!handle.is_null());
+        let ptr = GlobalLock(handle).cast::<u32>();
+        assert!(!ptr.is_null());
+        std::ptr::copy_nonoverlapping([20u32, 960, 420, 0, 1].as_ptr(), ptr, 5);
+        std::ptr::copy_nonoverlapping(names.as_ptr(), ptr.add(5).cast::<u16>(), names.len());
+        GlobalUnlock(handle);
+        let drop = FileDrop(handle);
+        let mut point = POINT::default();
+        assert_ne!(DragQueryPoint(drop.0, &mut point), 0);
+        assert_eq!((point.x, point.y), (960, 420));
+        let paths = drop.paths().unwrap();
+        assert_eq!(paths[0], std::path::Path::new(r"C:\Pictures\α.png"));
+        assert_eq!(paths[1], std::path::Path::new(r"C:\Folder B\shot.jpg"));
+    }
+}
+
 struct Host {
     app: App,
     canvas: Canvas,
@@ -308,6 +366,7 @@ impl Host {
         let (x, y) = (px as f32 / s, py as f32 / s);
         let mut redraw = true;
         match msg {
+            WM_CAPTURECHANGED | WM_CANCELMODE => self.app.cancel_drag(),
             WM_PRINTCLIENT | WM_PRINT => {
                 self.paint(hwnd, Some(wp as isize));
                 return Some(0);
@@ -360,8 +419,8 @@ impl Host {
                 );
             }
             WM_LBUTTONUP => {
+                self.app.up(x, y);
                 ReleaseCapture();
-                self.app.up(x, y)
             }
             WM_MOUSEMOVE => {
                 let mut track = TRACKMOUSEEVENT {
@@ -462,6 +521,28 @@ impl Host {
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_DROPFILES => {
+            let files = FileDrop(wp as HDROP);
+            let mut point = POINT::default();
+            if DragQueryPoint(files.0, &mut point) != 0 {
+                let paths = files.paths();
+                drop(files);
+                HOST.with(|h| {
+                    if let Ok(mut state) = h.try_borrow_mut() {
+                        if let Some(host) = state.as_mut() {
+                            let scale = host.scale();
+                            host.app.drop_photos(
+                                paths,
+                                point.x as f32 / scale,
+                                point.y as f32 / scale,
+                            );
+                            wake();
+                        }
+                    }
+                });
+            }
+            return 0;
+        }
         WM_DESTROY => {
             SERVICE_WINDOW.store(null_mut(), Ordering::Release);
             PostQuitMessage(0);
@@ -571,6 +652,7 @@ unsafe fn start() -> Result<(), String> {
         return Err("Could not open a Windows desktop window.".into());
     }
     WINDOW.with(|w| w.set(hwnd));
+    DragAcceptFiles(hwnd, 1);
     SERVICE_WINDOW.store(hwnd, Ordering::Release);
     let dpi = GetDpiForWindow(hwnd) as f32;
     let mut bounds = RECT {

@@ -213,6 +213,13 @@ impl Worker {
                 self.open = false;
                 self.screen = Screen::Home;
             }
+            Command::Action(id, _) if id == "browse_projects" => {
+                if self.working || !self.active {
+                    return Err("Wait for the shared workspace to finish updating.".into());
+                }
+                self.action("pause", Fields::new())?;
+                self.emit(Event::BrowseProjects);
+            }
             Command::Action(id, _) if id == "quick_new" => {
                 if self.working || self.created.is_some() {
                     return Err("Please wait for the current request.".into());

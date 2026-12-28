@@ -1,6 +1,7 @@
 use super::*;
 impl App {
     pub(super) fn show(&mut self, form: Form, title: &str, items: Vec<Item>) {
+        self.cancel_drag();
         self.dismiss();
         self.settings = false;
         self.expanded = false;
@@ -111,6 +112,10 @@ impl App {
         let fields = dialog.fields.clone();
         match self.form.clone() {
             Form::Info => self.dismiss(),
+            Form::Projects(paths) => self.project_action(id, &paths)?,
+            Form::CreateProject if id == "back" => self.projects()?,
+            Form::CreateProject => self.create_project(&fields["name"])?,
+
             Form::Service(k) => {
                 if !self.pending.is_empty() {
                     return Err("Please wait while shared changes are saved.".into());
@@ -298,7 +303,9 @@ impl App {
                 self.source = !self.source;
                 self.focus = Focus::Editor;
             }
-            "pick" | "example" if !self.ws.shared => self.select(cmd)?,
+            "projects" => self.projects()?,
+            "pick" if !self.ws.shared => self.pick_project()?,
+            "example" if !self.ws.shared => self.select(cmd)?,
             "new" if self.ws.shared && self.can_create() => {
                 self.send(
                     Service::Sharing,
@@ -507,6 +514,12 @@ impl App {
     }
     pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) {
         self.reset_caret();
+        if self.dragging_photo() {
+            if vk == 27 {
+                self.cancel_drag()
+            }
+            return;
+        }
         if let Some(d) = &mut self.dialog {
             if let Some(id) = d.key(vk, ctrl, shift) {
                 self.submit(&id)
@@ -534,6 +547,7 @@ impl App {
             return;
         }
         let cmd = match (vk, ctrl) {
+            (80, true) if shift => "projects",
             (75, true) if !shift => "link",
             (73, true) if shift => "photo",
             (188, true) => "settings",
@@ -612,6 +626,9 @@ impl App {
         self.tree.rebuild(&self.ws)
     }
     pub fn insert(&mut self, s: &str) {
+        if self.dragging_photo() {
+            return;
+        }
         self.reset_caret();
         if let Some(d) = &mut self.dialog {
             d.insert(s);

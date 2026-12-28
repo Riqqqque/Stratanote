@@ -204,6 +204,17 @@ impl App {
     fn event(&mut self, k: Service, event: Event) -> Result<()> {
         let visible = matches!(self.form,Form::Service(kind) if kind==k) && self.dialog.is_some();
         match event {
+            Event::BrowseProjects if !self.ws.shared => self.projects()?,
+            Event::Error(e)
+                if k == Service::Sharing
+                    && self.ws.shared
+                    && matches!(self.form, Form::Projects(_)) =>
+            {
+                if let Some(d) = &mut self.dialog {
+                    d.busy = false;
+                    d.error = e;
+                }
+            }
             Event::Working(on) => {
                 self.workers.get_mut(&k).unwrap().busy = on;
                 if visible {

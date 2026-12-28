@@ -89,6 +89,55 @@ impl App {
             }
         }
     }
+    pub fn drop_photos(&mut self, paths: Result<Vec<std::path::PathBuf>>, x: f32, y: f32) {
+        if self.dialog.is_some() || self.settings {
+            return;
+        }
+        if let Err(err) = self.import_drop(paths, x, y) {
+            self.error(err)
+        }
+    }
+    fn import_drop(
+        &mut self,
+        paths: Result<Vec<std::path::PathBuf>>,
+        x: f32,
+        y: f32,
+    ) -> Result<()> {
+        if self.ws.readonly {
+            return Err("This note is read only.".into());
+        }
+        if self.mode == Mode::Graph || !self.layout.editor.contains(x, y) || self.active.is_empty()
+        {
+            return Err("Drop photos onto the open note where you want them to appear.".into());
+        }
+        let paths = paths?;
+        if paths.is_empty() || paths.len() > 16 {
+            return Err("Drop up to 16 photos at once.".into());
+        }
+        for path in &paths {
+            let meta = fs::symlink_metadata(path).map_err(|_| "Could not read a dropped photo.")?;
+            if !meta.is_file() || storage::reparse(&meta) || !path.is_absolute() {
+                return Err(
+                    "Drag photo files into the note. Folders and shortcuts cannot be added.".into(),
+                );
+            }
+        }
+        let root = if self.ws.shared || crate::sync::enabled(&self.ws.root) {
+            ""
+        } else {
+            &self.ws.root
+        };
+        let editor = self
+            .editors
+            .get_mut(&self.active)
+            .ok_or("Open a note to add photos.")?;
+        let action = editor.drop_photos(root, &self.active, &paths, x, y)?;
+        self.focus = Focus::Editor;
+        self.graph.blur();
+        self.reset_caret();
+        self.editor_action(action);
+        Ok(())
+    }
     pub(super) fn photo(&mut self, paste: bool) -> Result<()> {
         if self.ws.readonly || self.active.is_empty() || self.mode == Mode::Graph {
             return Ok(());

@@ -29,6 +29,21 @@ pub fn enabled(root: &str) -> bool {
     !root.is_empty() && config::location(root).is_ok_and(|file| file.is_file())
 }
 
+// A paused or unreadable connection still counts as configured. Fail
+// closed before creating a private project under an existing connection.
+pub(crate) fn configured_in_path(path: &std::path::Path) -> Result<bool, String> {
+    for ancestor in path.ancestors() {
+        let name = ancestor.to_str().ok_or("Unsupported folder name.")?;
+        if config::location(name)?
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Include tombstones and paused connections. A name that looks free on disk
 /// may still identify a shared note while an offline change awaits review.
 pub(crate) fn previous_paths(root: &str) -> Result<Vec<String>, String> {

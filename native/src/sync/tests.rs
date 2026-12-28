@@ -401,6 +401,9 @@ fn automatic_names_reserve_previous_paths_even_while_paused() {
     }
     .save()
     .unwrap();
+    let candidate = fixture.folder.join("Stratanote Projects").join("Lab");
+    assert!(configured_in_path(&candidate).unwrap());
+    assert!(configured_in_path(&fixture.folder).unwrap());
     assert_eq!(ws.next_untitled().unwrap(), "Untitled 3.md");
     let path = "Untitled 3.md".to_owned();
     ws.change([(path.clone(), Some("pending".into()))].into())
@@ -408,6 +411,7 @@ fn automatic_names_reserve_previous_paths_even_while_paused() {
     ws.change([(path, None)].into()).unwrap();
     assert_eq!(ws.next_untitled().unwrap(), "Untitled 4.md");
     config::forget(&ws.root).unwrap();
+    assert!(!configured_in_path(&candidate).unwrap());
     assert_eq!(ws.next_untitled().unwrap(), "Untitled.md");
 }
 

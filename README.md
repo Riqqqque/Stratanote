@@ -8,12 +8,20 @@ A Windows Markdown workspace. Your notes stay in an ordinary folder as UTF-8 .md
 
 Run `Stratanote.exe` on Windows 11 x64. The desktop uses Rust, Win32, Direct2D and DirectWrite. If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). It runs without a browser runtime or Node. Extract the entire portable ZIP and keep the fonts, sharing and licenses folders beside the executable. The Windows setup package installs for the current user. Click **New note** and start typing. The first note goes into a new Stratanote folder in Documents. If that name is taken, the app picks a fresh numbered folder. You can also choose **Open folder** or **Open example vault**. The example lives in its own local app data folder and never populates a personal vault. The last folder reopens on startup.
 
+## Keep projects separate
+
+Click **Projects** at the top left or press **Ctrl+Shift+P**. Choose **New private project**, enter a name and press **Enter**. Start typing in the blank note. Repeat for each project. Use **Projects** to switch back by name or open an existing folder. Each project has its own search, graph and folder sync settings.
+
+New projects live in separate folders under `Documents\Stratanote Projects`. Stratanote sync starts off and invitations to other notes grant no access. A subfolder inside a synced notebook can sync with its parent. Use a separate project for private work. Back up local projects separately, including their attachments. Windows folder permissions and other services such as OneDrive still apply.
+
 ## Connect notes and add photos
 
 - In a note, click **Link** or press **Ctrl+K**. Search by name or path. Select text first to use it as the label. In a local notebook you can also type a new name and choose **Create and link**.
 - Open **Graph view** with **Ctrl+G**. Choose **Link notes**, then click the starting dot and the destination dot, or drag from one to the other. This adds a real wiki link at the end of the first note. Open that note and use **Ctrl+Z** to undo the edit. **Esc** cancels linking.
 - Choose **New note** in the graph or double-click empty space to start writing beside the graph. The label button switches between automatic, more labels and focused labels.
-- Click **Photo** or paste a screenshot with **Ctrl+V**. Import PNG, JPEG, WebP or BMP files up to 24 MiB. Stratanote keeps the original untouched and adds a copy up to 960 pixels on its longest side and 512 KiB. Camera metadata is stripped. Large photos may lose detail.
+- Drop up to 16 image files from File Explorer into the note, click **Photo** or paste a screenshot with **Ctrl+V**. Import PNG, JPEG, WebP or BMP files up to 24 MiB. Stratanote keeps the original untouched and adds a copy up to 960 pixels on its longest side and 512 KiB. Camera metadata is stripped. Large photos may lose detail.
+
+- In live preview, drag a photo left or right in the writing column and up or down between lines. Drop below the last line to add space. Press **Esc** to cancel or **Ctrl+Z** to undo. Switch modes with **Ctrl+E**. Each image occupies its own Markdown line. Version 0.1.4 and later read the horizontal position from an optional image title such as `"stratanote-x:5000"`.
 
 Local notebooks store imported copies under `Attachments`. Keep that folder when moving or backing up the notebook. Markdown-only backups and folder sync skip separate files. Photos inserted after connecting sync or while editing shared notes are embedded in Markdown so they travel with the note. Sharing a separate local copy includes its imported photos after confirmation. If connecting an existing local folder, reinsert earlier photos after connecting to make them available on other devices. Use version 0.1.3 or later to preview photos. Source mode shows embedded image data as a single selectable item.
 
@@ -25,6 +33,7 @@ Use the gear or Ctrl+, for Midnight (default dark), Charcoal or Paper. The bundl
 
 | Shortcut | Action |
 | --- | --- |
+| Ctrl+Shift+P | Create or switch projects. |
 | Ctrl+N | Open a blank note and type immediately. Use F2 to name it later. |
 | Ctrl+Shift+N | Enter a name or a path such as Research/Map before creating a local note. |
 | Ctrl+O | Find a note by name or path. Use arrows and Enter. |

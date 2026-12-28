@@ -46,8 +46,9 @@ pub enum Event {
     FocusShared(String),
     Shared(String, bool, bool, Fields), // enter/refresh, workspace name, can_edit, map of path->text (drafts included)
     Acknowledged(String, String),
-    Local,  // leave shared workspace
-    Rescan, // sync wrote local files
+    Local,          // leave shared workspace
+    BrowseProjects, // explicit pause completed
+    Rescan,         // sync wrote local files
 }
 // Wake the window only when work arrives or the sender disconnects.
 // Field order matters: drop the sender before posting the disconnect wake.
