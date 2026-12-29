@@ -28,7 +28,10 @@ fn hit(hits: &mut Vec<Hit>, r: Rect, cmd: &'static str, p: &str, hint: &'static 
 }
 impl App {
     fn hot(&self, r: Rect) -> bool {
-        self.dialog.is_none() && !self.settings && r.contains(self.mx, self.my)
+        self.menu.is_none()
+            && self.dialog.is_none()
+            && !self.settings
+            && r.contains(self.mx, self.my)
     }
     fn button(
         &mut self,
@@ -290,7 +293,7 @@ impl App {
                     } else {
                         ChevronDown
                     },
-                    rect(x - 18., top, 14., 32.),
+                    rect(x - 18., visual.y, 14., visual.h),
                     13.,
                     t.dim,
                 )
@@ -330,7 +333,7 @@ impl App {
             );
             if options {
                 let r = rect(right - 36., top + 3., 25., 26.);
-                icon(c, Ellipsis, r, 16., t.ink);
+                icon(c, Ellipsis, c.button(r, self.hot(r)), 16., t.ink);
                 hit(&mut self.hits, r, "options", p, "Note options")
             }
         }
@@ -453,18 +456,17 @@ impl App {
             let r = rect(left, 6., width, 34.);
             let end = left + width;
             if end > strip.x && left < strip.x + strip.w {
-                if active || self.hot(r) {
-                    let visible = rect(
-                        left.max(strip.x),
-                        r.y,
-                        end.min(strip.x + strip.w) - left.max(strip.x),
-                        r.h,
-                    );
-                    let tab = if active {
-                        visible
-                    } else {
-                        c.button(visible, true)
-                    };
+                let visible = rect(
+                    left.max(strip.x),
+                    r.y,
+                    end.min(strip.x + strip.w) - left.max(strip.x),
+                    r.h,
+                );
+                let over = self.hot(visible) && !self.hot(rect(end - 26., 12., 22., 22.));
+                let anim = c.button(visible, over);
+                let lift = anim.y + (anim.h - visible.h) * 0.5 - visible.y;
+                if active || over {
+                    let tab = if active { visible } else { anim };
                     c.round(tab, 8., if active { t.panel } else { t.hover });
                     c.fill(
                         rect(tab.x, 30., tab.w, 10.),
@@ -475,12 +477,12 @@ impl App {
                 icon(
                     c,
                     if graph { Network } else { FileText },
-                    rect(left + 6., 6., 18., 33.),
+                    rect(left + 6., 6. + lift, 18., 33.),
                     16.,
                     color,
                 );
                 c.centered(
-                    rect(left + 29., 6., width - 58., 34.),
+                    rect(left + 29., 6. + lift, width - 58., 34.),
                     if graph { "Graph view" } else { title(p) },
                     13.,
                     if active { 600 } else { 400 },
@@ -500,8 +502,9 @@ impl App {
                     left = end;
                     continue;
                 }
-                let cross = c.button(cross, self.hot(cross));
-                if self.hot(cross) {
+                let over_cross = self.hot(cross);
+                let cross = c.button(cross, over_cross);
+                if over_cross {
                     c.round(cross, 5., t.selected)
                 }
                 icon(c, X, cross, 14., color);
@@ -534,7 +537,15 @@ impl App {
             "Backlinks · Ctrl+Alt+B",
             self.back,
         );
-        let graph = self.mode == Mode::Graph;
+        if self.mode == Mode::Graph {
+            return;
+        }
+        let end = if self.mode == Mode::Split {
+            x + (w * self.ratio).round()
+        } else {
+            end
+        };
+        let w = end - x;
         let mut right = end - 10.;
         if !self.active.is_empty() {
             right -= 28.;
@@ -546,7 +557,7 @@ impl App {
                 "Toggle graph split · Ctrl+Shift+G",
                 false,
             );
-            if !graph {
+            if w >= 192. {
                 right -= 28.;
                 self.button(
                     c,
@@ -618,9 +629,8 @@ impl App {
                 }
             }
         }
-        let crumb = if graph {
-            "Graph view".into()
-        } else if self.active.is_empty() {
+        c.fill(rect(x, 79., w, 1.), t.line);
+        let crumb = if self.active.is_empty() {
             "Stratanote".into()
         } else {
             stem(&self.active).replace('/', "   /   ")
@@ -777,19 +787,22 @@ impl App {
                     w - 4.,
                     y.min(self.h) - top.max(40.) - 2.,
                 );
+                let visual = c.button(b, self.hot(b));
+                let lift = visual.y + (visual.h - b.h) * 0.5 - b.y;
                 if self.hot(b) {
-                    c.round(c.button(b, true), 6., t.hover)
+                    c.round(visual, 6., t.hover)
                 }
                 hit(&mut self.hits, b, "open", &p, "");
                 text(
                     c,
-                    rect(x + 16., top + 10., w - 32., 22.),
+                    rect(x + 16., top + 10. + lift, w - 32., 22.),
                     title(&p),
                     14.,
                     600,
                     t.strong,
                 );
                 for (dx, ty, s, mark, width) in runs {
+                    let ty = ty + lift;
                     if mark {
                         c.round(rect(x + 16. + dx, ty, width, 16.), 2., t.selected)
                     }
@@ -872,6 +885,7 @@ impl App {
     }
     pub fn draw(&mut self, c: &Canvas) {
         let t = self.theme();
+        c.animations(!self.prefs.reduce_motion);
         self.hits.clear();
         self.layout = Layout::default();
         self.rail(c);
@@ -894,7 +908,7 @@ impl App {
         // side panes are expanded on a narrow window.
         let back = back.min((self.w - x - 200.).max(0.));
         let w = self.w - x - back;
-        let h = self.h - 104.;
+        let h = self.h - 105.;
         if side > 0. {
             self.sidebar(c, x)
         }
@@ -906,7 +920,7 @@ impl App {
         } else {
             w
         };
-        let editor = rect(x, 79., split, h);
+        let editor = rect(x, 80., split, h);
         let focused = self.dialog.is_none() && !self.settings && self.focused;
         if editor.w > 0. {
             if let Some(e) = self.editors.get_mut(&self.active) {
@@ -932,20 +946,40 @@ impl App {
         }
         if self.mode != Mode::Note {
             let offset = if self.mode == Mode::Split { 1. } else { 0. };
-            let g = rect(x + split + offset, 79., w - split - offset, h);
+            let g = rect(x + split + offset, 40., w - split - offset, h + 40.);
             if self.ws.partial {
                 c.text(g.x + 20., g.y + 24., "Indexing links…", 14., 400, t.dim);
             } else {
                 self.layout.graph = g;
                 self.graph.permissions(
-                    self.can_create(),
+                    self.can_create() && !self.ws.readonly,
                     !self.ws.readonly && self.ws.paths.len() > 1,
                 );
+                let full = self.mode == Mode::Graph;
+                let title = full && g.w >= 680.;
+                let toggle = full && !self.active.is_empty() && g.w >= 170.;
+                self.graph
+                    .header(if title { 112. } else { 0. }, if toggle { 48. } else { 0. });
                 self.graph
                     .draw(c, g, t, focused && self.focus == Focus::Graph);
+                if title {
+                    c.centered(rect(g.x, 40., 110., 40.), "Graph view", 13., 600, t.strong);
+                    c.fill(rect(g.x + 110., 50., 1., 20.), t.line);
+                }
+                if toggle {
+                    c.fill(rect(g.x + g.w - 48., 50., 1., 20.), t.line);
+                    self.button(
+                        c,
+                        rect(g.x + g.w - 38., 46., 28., 28.),
+                        Columns2,
+                        "split",
+                        "Toggle graph split · Ctrl+Shift+G",
+                        false,
+                    );
+                }
             }
             if offset > 0. {
-                self.divider(c, x + split, 79., h, "split-grip")
+                self.divider(c, x + split, 40., h + 40., "split-grip")
             }
         }
         self.status(c, rect(x, self.h - 25., w, 25.));
@@ -975,6 +1009,7 @@ impl App {
                 &self.updater.message,
                 self.updater.ready.is_some(),
                 self.local(),
+                !self.prefs.reduce_motion,
             );
         } else if let Some(d) = &mut self.dialog {
             d.draw(
@@ -986,6 +1021,8 @@ impl App {
                 self.my,
                 self.caret_on && self.focused,
             )
+        } else if let Some(menu) = &self.menu {
+            menu.draw(c, t);
         } else if self.hover.is_none() && self.drag == Drag::None && self.mx >= 0. {
             if let Some(label) = self.hint() {
                 let w = c.measure(label, 12., 500) + 18.;
@@ -1016,7 +1053,7 @@ impl App {
             None
         }
     }
-    fn hit(&self) -> Option<&Hit> {
+    pub(super) fn hit(&self) -> Option<&Hit> {
         self.hits
             .iter()
             .rev()
@@ -1031,6 +1068,13 @@ impl App {
     }
     pub fn cursor(&self) -> Cursor {
         let (x, y) = (self.mx, self.my);
+        if let Some(menu) = &self.menu {
+            return if menu.at(x, y).is_some() {
+                Cursor::Hand
+            } else {
+                Cursor::Arrow
+            };
+        }
         if let Some(d) = &self.dialog {
             return if d.hand(x, y) {
                 Cursor::Hand
@@ -1077,6 +1121,19 @@ impl App {
         self.reset_caret();
         self.hover = Some(Instant::now());
         self.cancel_drag();
+        if right {
+            self.menu = None;
+            if self.dialog.is_none() && !self.settings {
+                self.context_menu(x, y);
+            }
+            return;
+        }
+        if let Some(menu) = self.menu.take() {
+            if let Some(i) = menu.at(x, y) {
+                self.choose_menu(menu, i);
+            }
+            return;
+        }
         if let Some(d) = &mut self.dialog {
             if let Some(id) = d.down(x, y) {
                 self.submit(&id)
@@ -1094,12 +1151,6 @@ impl App {
         if let Some(b) = self.hit() {
             let cmd = b.cmd;
             let p = b.value.clone();
-            if right {
-                if cmd == "open" {
-                    self.action("options", &p)
-                }
-                return;
-            }
             match cmd {
                 "tree-grip" => self.drag = Drag::Tree,
                 "split-grip" => self.drag = Drag::Split,
@@ -1113,7 +1164,7 @@ impl App {
             }
             return;
         }
-        if !right && self.layout.editor.contains(x, y) {
+        if self.layout.editor.contains(x, y) {
             self.focus = Focus::Editor;
             self.graph.blur();
             self.drag = Drag::Editor;
@@ -1121,7 +1172,7 @@ impl App {
                 let action = e.down(x, y, shift, double, self.ws.readonly);
                 self.editor_action(action)
             }
-        } else if !right && self.layout.graph.contains(x, y) {
+        } else if self.layout.graph.contains(x, y) {
             self.focus = Focus::Graph;
             self.drag = Drag::Graph;
             self.graph.press(x, y, double)
@@ -1133,6 +1184,10 @@ impl App {
         self.mx = x;
         self.my = y;
         self.hover = Some(Instant::now());
+        if let Some(m) = &mut self.menu {
+            m.selected = m.at(x, y);
+            return true;
+        }
         if let Some(d) = &mut self.dialog {
             if pressed {
                 d.drag(x, y)
@@ -1204,6 +1259,9 @@ impl App {
     }
     pub fn wheel(&mut self, x: f32, y: f32, delta: f32) {
         if self.settings {
+            return;
+        }
+        if self.menu.take().is_some() {
             return;
         }
         let dy = -delta * 0.75;

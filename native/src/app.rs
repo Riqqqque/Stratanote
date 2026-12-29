@@ -1,5 +1,6 @@
 mod commands;
 mod composition;
+mod context;
 mod projects;
 mod services;
 #[cfg(test)]
@@ -31,6 +32,7 @@ type Result<T> = std::result::Result<T, String>;
 struct Preferences {
     theme: u8,
     auto: bool,
+    reduce_motion: bool,
     active: Fields,
     backups: Fields,
     projects: Vec<String>,
@@ -84,6 +86,8 @@ enum Form {
     #[default]
     Info,
     New,
+    GraphNote(f32, f32),
+    InFolder(String),
     Rename(String, String),
     Remove(String, String),
     Options(String),
@@ -150,6 +154,7 @@ pub struct App {
     grip: f32,
     layout: Layout,
     hits: Vec<Hit>,
+    menu: Option<context::Menu>,
     hover: Option<Instant>,
     blink: Option<Instant>,
     blink_steps: u8,
@@ -231,6 +236,9 @@ impl App {
         a
     }
     pub fn size(&mut self, w: f32, h: f32) {
+        if self.w != w || self.h != h {
+            self.menu = None;
+        }
         self.w = w;
         self.h = h;
     }
@@ -290,6 +298,7 @@ impl App {
             self.dismiss();
         }
         let _ = self.send(Service::Sync, Command::FinishSync);
+        self.menu = None;
         self.layout = Layout::default();
         self.hits.clear();
         self.workers.remove(&Service::Backup);
@@ -344,11 +353,7 @@ impl App {
                 })
         };
         if let Some(path) = path {
-            let mode = self.mode;
-            let focus = self.focus;
-            self.open(&path);
-            self.mode = mode;
-            self.focus = focus;
+            self.load_tab(&path);
         } else {
             self.active.clear();
             self.words = 0;
@@ -388,16 +393,20 @@ impl App {
         } else {
             Focus::Editor
         };
+        if self.mode == Mode::Note {
+            self.graph.stop_link();
+        }
         self.graph.blur();
         self.refresh_graph();
     }
-    fn open(&mut self, p: &str) {
+    // Refreshing a tab in the background must not close the graph or end linking.
+    fn load_tab(&mut self, p: &str) -> bool {
         if let Err(e) = self.ws.load_visible(p) {
             self.error(e);
-            return;
+            return false;
         }
         let Some(text) = self.ws.index.notes.get(p) else {
-            return;
+            return false;
         };
         self.words = text.split_whitespace().count();
         if !self.tabs.iter().any(|s| s == p) {
@@ -412,8 +421,15 @@ impl App {
         if !self.ws.shared {
             self.prefs.active.insert(self.ws.root.clone(), p.into());
         }
+        true
+    }
+    fn open(&mut self, p: &str) {
+        if !self.load_tab(p) {
+            return;
+        }
         if self.mode == Mode::Graph {
-            self.mode = Mode::Note
+            self.mode = Mode::Note;
+            self.graph.stop_link();
         }
         self.focus = Focus::Editor;
         self.graph.blur();
@@ -430,7 +446,11 @@ impl App {
             self.active.clear();
             self.words = 0;
             if let Some(last) = self.tabs.last().cloned() {
-                self.open(&last)
+                if self.mode == Mode::Graph {
+                    self.load_tab(&last);
+                } else {
+                    self.open(&last);
+                }
             } else if self.mode == Mode::Split {
                 self.mode = Mode::Graph;
                 self.focus = Focus::Graph;
@@ -539,6 +559,7 @@ impl App {
     pub fn focus_window(&mut self, on: bool) {
         self.focused = on;
         if !on {
+            self.menu = None;
             self.cancel_drag();
             self.hover = None;
             if self.save_due.is_some() {
@@ -560,7 +581,11 @@ impl App {
         self.reset_caret()
     }
     fn animate(&self) -> bool {
-        !self.hidden && self.mode != Mode::Note && self.graph.moving()
+        !self.hidden
+            && self.mode != Mode::Note
+            && self.menu.is_none()
+            && !matches!(self.form, Form::GraphNote(..))
+            && self.graph.moving()
     }
     fn blinking(&self) -> bool {
         self.blink_steps != 0

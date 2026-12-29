@@ -67,40 +67,38 @@ impl Rect {
 struct Hover {
     bounds: Rect,
     start: Instant,
+    from: f32,
+    hot: bool,
     seen: bool,
     moving: bool,
 }
 
-const HOVER_SECONDS: f32 = 0.16;
-
-// Keep both the animation and its outline inside the original click target.
-// A quick rise and short settling motion costs no frames once stationary.
-fn button_bounds(r: Rect, progress: f32) -> Rect {
-    let t = progress.clamp(0., 1.);
-    let lift = if t < 0.65 {
-        1. - (1. - t / 0.65).powi(2)
-    } else {
-        1. - 0.35 * ((t - 0.65) / 0.35).powi(2)
-    };
-    let mut visual = r.inset(1. - lift, 1.);
-    visual.y -= lift.min(r.h * 0.5);
-    visual
+impl Hover {
+    fn sample(&self, now: Instant) -> (f32, bool) {
+        let duration = if self.hot { 0.19 } else { 0.14 };
+        let t = (now - self.start).as_secs_f32() / duration;
+        if t >= 1. {
+            return (if self.hot { 1. } else { 0. }, false);
+        }
+        // Reverse from the current position, even during a fast pointer sweep.
+        let remaining = 1. - t;
+        let level = if self.hot {
+            let rise = 1. + remaining * remaining * (2. - 3. * remaining);
+            self.from + (1. - self.from) * rise
+        } else {
+            self.from * remaining * remaining * (1. + 2. * t)
+        };
+        (level, true)
+    }
 }
 
-fn motion_enabled() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
-    };
-    let mut enabled = 0i32;
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            (&mut enabled as *mut i32).cast(),
-            0,
-        );
-    }
-    enabled != 0
+// Always leave room for the peak of the pop. Keep partial rows and outlines
+// inside the original hit area even at fractional scaling.
+fn button_bounds(r: Rect, level: f32) -> Rect {
+    let pad = 2.25_f32.min(r.h.max(0.) * 0.12);
+    let mut visual = r.inset((1. - level).max(0.), pad);
+    visual.y -= pad * (level / 1.14).clamp(0., 1.);
+    visual
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,7 +546,7 @@ pub struct Canvas {
     dc: Option<Surface>,
     fonts: RefCell<Fonts>,
     hover: RefCell<Vec<Hover>>,
-    motion: bool,
+    motion: Cell<bool>,
 }
 
 impl Canvas {
@@ -574,7 +572,7 @@ impl Canvas {
             display,
             fonts: RefCell::new(fonts),
             hover: RefCell::new(Vec::new()),
-            motion: motion_enabled(),
+            motion: Cell::new(true),
             dc: None,
             lost: false,
         })
@@ -702,32 +700,49 @@ impl Canvas {
         self.hover.borrow().iter().any(|h| h.moving)
     }
 
-    /// Paint at the returned rectangle but hit-test against the original.
+    pub fn animations(&self, enabled: bool) {
+        if !enabled && self.motion.replace(false) {
+            self.hover.borrow_mut().clear();
+        } else if enabled {
+            self.motion.set(true);
+        }
+    }
+
+    /// Animate the content and outline together. The caller keeps the
+    /// original rectangle for hit testing. Printing only samples live state.
     pub fn button(&self, r: Rect, hot: bool) -> Rect {
-        if !hot || !self.motion {
+        if !self.motion.get() {
             return button_bounds(r, 0.);
         }
         let mut hover = self.hover.borrow_mut();
-        let now = Instant::now();
-        let progress = if let Some(h) = hover.iter_mut().find(|h| h.bounds == r) {
-            let t = (now - h.start).as_secs_f32() / HOVER_SECONDS;
+        let level = if let Some(h) = hover.iter_mut().find(|h| h.bounds == r) {
+            let now = Instant::now();
+            let (level, moving) = h.sample(now);
             if self.dc.is_none() {
-                h.seen = true;
-                h.moving = t < 1.;
+                let changed = h.hot != hot;
+                if changed {
+                    h.start = now;
+                    h.from = level;
+                    h.hot = hot;
+                }
+                h.moving = moving || changed;
+                h.seen = hot || h.moving;
             }
-            t
-        } else if self.dc.is_none() {
-            hover.push(Hover {
-                bounds: r,
-                start: now,
-                seen: true,
-                moving: true,
-            });
-            0.
+            level
         } else {
-            1.
+            if hot && self.dc.is_none() {
+                hover.push(Hover {
+                    bounds: r,
+                    start: Instant::now(),
+                    from: 0.,
+                    hot: true,
+                    seen: true,
+                    moving: true,
+                });
+            }
+            0.
         };
-        button_bounds(r, progress)
+        button_bounds(r, level)
     }
 
     pub fn centered(&self, r: Rect, text: &str, size: f32, weight: u16, c: Color) {
@@ -911,17 +926,42 @@ mod tests {
     fn hover_and_outline_stay_inside_hit_target() {
         for width in [20., 27.5, 32., 112., 428.] {
             let hit = Rect::new(9.5, 45.25, width, 29.);
-            for step in 0..=100 {
+            for step in 0..=115 {
                 let visual = button_bounds(hit, step as f32 / 100.);
                 let path = visual.inset(0.75, 0.75);
                 assert!(path.x >= hit.x + 0.75 && path.y >= hit.y + 0.75);
                 assert!(path.x + path.w + 0.75 <= hit.x + hit.w + 0.001);
                 assert!(path.y + path.h + 0.75 <= hit.y + hit.h + 0.001);
             }
-            assert!(button_bounds(hit, 0.65).y < button_bounds(hit, 1.).y);
+            assert!(button_bounds(hit, 1.13).y < button_bounds(hit, 1.).y);
             assert!(button_bounds(hit, 1.).y < button_bounds(hit, 0.).y);
-            assert_eq!(button_bounds(hit, 1.), button_bounds(hit, 2.));
+            assert_eq!(button_bounds(hit, 1.14), button_bounds(hit, 2.));
         }
+    }
+
+    #[test]
+    fn hover_reverses_without_a_jump_and_stops_at_rest() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let mut h = Hover {
+            bounds: Rect::new(0., 0., 32., 30.),
+            start,
+            from: 0.,
+            hot: true,
+            seen: true,
+            moving: true,
+        };
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(h.sample(start), (0., true));
+        assert!(h.sample(at(110)).0 > 1.08);
+        assert_eq!(h.sample(at(200)), (1., false));
+        let level = h.sample(at(55)).0;
+        h.from = level;
+        h.hot = false;
+        h.start = at(55);
+        assert_eq!(h.sample(at(55)).0, level);
+        assert!(h.sample(at(125)).0 < level);
+        assert_eq!(h.sample(at(201)), (0., false));
     }
 
     #[test]

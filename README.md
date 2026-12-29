@@ -8,6 +8,10 @@ A Windows Markdown workspace. Your notes stay in an ordinary folder as UTF-8 .md
 
 Run `Stratanote.exe` on Windows 11 x64. The desktop uses Rust, Win32, Direct2D and DirectWrite. If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). It runs without a browser runtime or Node. Extract the entire portable ZIP and keep the fonts, sharing and licenses folders beside the executable. The Windows setup package installs for the current user. Click **New note** and start typing. The first note goes into a new Stratanote folder in Documents. If that name is taken, the app picks a fresh numbered folder. You can also choose **Open folder** or **Open example vault**. The example lives in its own local app data folder and never populates a personal vault. The last folder reopens on startup.
 
+## Button animations
+
+Hover over a button to see it lift and settle. Turn off **Settings → Hover animations** for static controls. This preference is saved in Stratanote and works independently of Windows animation settings.
+
 ## Keep projects separate
 
 Click **Projects** at the top left or press **Ctrl+Shift+P**. Choose **New private project**, enter a name and press **Enter**. Start typing in the blank note. Repeat for each project. Use **Projects** to switch back by name or open an existing folder. Each project has its own search, graph and folder sync settings.
@@ -17,7 +21,9 @@ New projects live in separate folders under `Documents\Stratanote Projects`. Str
 ## Connect notes and add photos
 
 - In a note, click **Link** or press **Ctrl+K**. Search by name or path. Select text first to use it as the label. In a local notebook you can also type a new name and choose **Create and link**.
-- Open **Graph view** with **Ctrl+G**. Choose **Link notes**, then click the starting dot and the destination dot, or drag from one to the other. This adds a real wiki link at the end of the first note. Open that note and use **Ctrl+Z** to undo the edit. **Esc** cancels linking.
+- Open **Graph view** with **Ctrl+G**. Right-click empty space, choose **Create note here**, type a name and press **Enter**. The dot is a Markdown note you can link immediately. Creating a dot reveals the global graph so a filter cannot hide it. The notes and links survive a restart. Manual positions last for the current workspace session.
+- Turn on **Link notes**, then click two dots or drag between them. Keep making connections until you click **Linking** again or press **Esc**. You can also right-click a dot and choose **Link from here**, then click the destination. Each connection adds a wiki link at the end of the first note. Open that note and use **Ctrl+Z** to undo the edit.
+- Right-click a dot to open it beside the graph. Right-click notes in the sidebar, search results, backlinks and tabs for actions on that note. Right-click folders to create a note inside them, or right-click in the editor for text and insertion commands. Actions depend on your permissions.
 - Choose **New note** in the graph or double-click empty space to start writing beside the graph. The label button switches between automatic, more labels and focused labels.
 - Drop up to 16 image files from File Explorer into the note, click **Photo** or paste a screenshot with **Ctrl+V**. Import PNG, JPEG, WebP or BMP files up to 24 MiB. Stratanote keeps the original untouched and adds a copy up to 960 pixels on its longest side and 512 KiB. Camera metadata is stripped. Large photos may lose detail.
 

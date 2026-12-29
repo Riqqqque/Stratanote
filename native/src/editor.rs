@@ -1084,6 +1084,31 @@ impl Editor {
             || self.task_at(x, y).is_some()
             || matches!(self.action_at(x, y), Action::Follow(_))
     }
+    // Right-click never follows a link, toggles a task or starts a drag.
+    pub fn context_at(&mut self, x: f32, y: f32) {
+        self.menu.clear();
+        self.suggesting = false;
+        if let Some(row) = self.nearest(y) {
+            if row.rect.contains(x, y) {
+                if let Some(range) = self.photo_range(row.line) {
+                    self.move_to(range.start, false);
+                    self.move_to(range.end, true);
+                    return;
+                }
+            }
+            let pos = if y >= row.rect.y + row.rect.h {
+                self.doc.len()
+            } else if y < row.rect.y {
+                self.lines[row.line].start
+            } else {
+                self.row_pos(row, x)
+            };
+            let range = self.selection.range();
+            if range.is_empty() || pos < range.start || pos > range.end {
+                self.move_to(pos, false);
+            }
+        }
+    }
     pub fn down(&mut self, x: f32, y: f32, shift: bool, double: bool, readonly: bool) -> Action {
         self.cancel_drag();
         if !readonly {

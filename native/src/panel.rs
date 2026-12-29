@@ -30,6 +30,7 @@ impl Page {
 }
 pub enum Command {
     Open,
+    GraphNote(String, f32, f32),
     Close, // hide panel only
     Action(String, Fields),
     Edit(String, String, String), // shared only: path, latest text
@@ -43,7 +44,7 @@ pub enum Event {
     Status(String),
     Working(bool),
     Error(String),
-    FocusShared(String),
+    FocusShared(String, Option<(f32, f32)>),
     Shared(String, bool, bool, Fields), // enter/refresh, workspace name, can_edit, map of path->text (drafts included)
     Acknowledged(String, String),
     Local,          // leave shared workspace

@@ -67,6 +67,7 @@ pub fn draw(
     update: &str,
     ready: bool,
     local: bool,
+    animations: bool,
 ) -> Vec<(Rect, &'static str)> {
     let width = 470.0_f32.min(w * 0.9);
     let inner = width - 50.0;
@@ -93,10 +94,10 @@ pub fn draw(
     c.overlay(Rect::new(0.0, 0.0, w, h), 0, 7.0 / 15.0);
     c.round(dialog, 12.0, t.panel);
     c.border(dialog, 12.0, t.line, 1.0);
-    c.text(left, y + 25.0, "Settings", 18.0, 700, t.ink);
+    c.text(left, y + 18.0, "Settings", 18.0, 600, t.strong);
 
     let hover = |r: Rect| !expanded && r.contains(mx, my);
-    let close = Rect::new(x + width - 44.0, y + 13.0, 31.0, 28.0);
+    let close = Rect::new(right - 32., y + 13., 32., 32.);
     let visual = c.button(close, hover(close));
     if hover(close) {
         c.round(visual, 6.0, t.hover);
@@ -109,8 +110,8 @@ pub fn draw(
     );
     hits.push((close, "close"));
 
-    c.text(left, y + 69.5, "Color theme", 14.0, 400, t.ink);
-    let select = Rect::new(right - 146.0, y + 62.0, 146.0, 32.0);
+    c.text(left, y + 55.5, "Color theme", 14.0, 400, t.ink);
+    let select = Rect::new(right - 168.0, y + 48.0, 168.0, 32.0);
     let visual = c.button(select, hover(select));
     c.round(visual, 5.0, t.input);
     let outline = if expanded {
@@ -136,7 +137,54 @@ pub fn draw(
     );
     hits.push((select, "theme"));
 
-    for offset in [114.0, 209.0] {
+    // Keep the entire label clickable and move it with its switch.
+    let toggle = |row: Rect, label: &str, enabled: bool, on: bool| {
+        let hot = enabled && hover(row);
+        let visual = c.button(row, hot);
+        let track = Rect::new(
+            visual.x + visual.w - 34.,
+            visual.y + (visual.h - 18.) * 0.5,
+            34.,
+            18.,
+        );
+        let label_width = c.measure(label, 14., 400).ceil() + 2.;
+        c.centered(
+            Rect::new(visual.x, visual.y, label_width, visual.h),
+            label,
+            14.,
+            400,
+            if !enabled {
+                t.dim
+            } else if hot {
+                t.strong
+            } else {
+                t.ink
+            },
+        );
+        c.round(track, 9., if on { t.fill } else { t.input });
+        if hot || !on {
+            c.border(track, 9., if hot { t.accent } else { t.dim }, 1.);
+        }
+        c.circle(
+            track.x + if on { 25. } else { 9. },
+            track.y + 9.,
+            6.,
+            if on {
+                0xffffff
+            } else if hot {
+                t.strong
+            } else {
+                t.sub
+            },
+        );
+        if !enabled {
+            c.overlay(track, t.panel, 0.35);
+        }
+    };
+    let motion = Rect::new(left, y + 86., inner, 30.);
+    toggle(motion, "Hover animations", true, animations);
+    hits.push((motion, "animations"));
+    for offset in [122.0, 209.0] {
         c.fill(Rect::new(left, y + offset, inner, 1.0), t.line);
     }
     let connection = if local {
@@ -151,12 +199,9 @@ pub fn draw(
     let action = |row: Rect, icon: Icon, label: &str, enabled: bool| {
         let hot = enabled && hover(row);
         let visual = c.button(row, hot);
-        let color = if hot {
-            c.round(visual, 6.0, t.hover);
-            t.strong
-        } else {
-            t.sub
-        };
+        c.round(visual, 6.0, if hot { t.selected } else { t.input });
+        c.border(visual, 6.0, if hot { t.accent } else { t.line }, 1.);
+        let color = if hot { t.strong } else { t.ink };
         let label_width = c.measure(label, 14., 400).min(visual.w - 24.);
         let start = visual.x + (visual.w - label_width - 24.) * 0.5;
         paint(
@@ -174,65 +219,33 @@ pub fn draw(
         );
     };
     for (i, (key, label, icon)) in actions.into_iter().enumerate() {
-        let row = Rect::new(left, y + 135.5 + 27.0 * i as f32, inner, 27.0);
+        let row = Rect::new(left, y + 131. + 37. * i as f32, inner, 32.);
         action(row, icon, label, true);
         hits.push((row, key));
     }
 
     c.text(
         left,
-        y + 230.0,
+        y + 224.0,
         concat!("Stratanote ", env!("CARGO_PKG_VERSION")),
         14.0,
-        700,
-        t.ink,
+        600,
+        t.strong,
     );
-    let toggle = Rect::new(left, y + 255.0, inner, 28.0);
-    let check_area = c.button(
-        Rect::new(left, toggle.y, 20., toggle.h),
-        configured && hover(toggle),
-    );
-    let checkbox = check_area.inset((check_area.w - 12.5) * 0.5, (check_area.h - 12.5) * 0.5);
-    if auto {
-        c.round(checkbox, 2.0, t.fill);
-        paint(c, Icon::Check, checkbox, 0xffffff);
-    } else {
-        let background = if configured {
-            t.input
-        } else if t.id == 2 {
-            t.hover
-        } else {
-            0x494949
-        };
-        c.round(checkbox, 2.0, background);
-        c.border(
-            checkbox,
-            2.0,
-            if configured && hover(toggle) {
-                t.accent
-            } else {
-                t.dim
-            },
-            1.0,
-        );
-    }
-    if configured {
-        hits.push((toggle, "auto"));
-    } else {
-        c.overlay(checkbox, t.panel, 0.35);
-    }
-    c.text(
-        left + 32.0,
-        y + 261.0,
+    let automatic = Rect::new(left, y + 252., inner, 30.);
+    toggle(
+        automatic,
         "Automatically update when I quit",
-        14.0,
-        400,
-        t.ink,
+        configured,
+        auto,
     );
+    if configured {
+        hits.push((automatic, "auto"));
+    }
     for (i, text) in lines.iter().enumerate() {
         c.text(
             left,
-            y + 292.5 + LEADING * i as f32,
+            y + 286.0 + LEADING * i as f32,
             text,
             SMALL,
             400,
@@ -243,8 +256,8 @@ pub fn draw(
     let check = Rect::new(
         left,
         y + 309.0 + extra,
-        38.0 + c.measure(check_text, 14.0, 400),
-        28.0,
+        48.0 + c.measure(check_text, 14.0, 400),
+        32.0,
     );
     action(check, Icon::RefreshCw, check_text, configured);
     if configured {
@@ -255,10 +268,10 @@ pub fn draw(
     if ready {
         let label = "Install and restart";
         let install = Rect::new(
-            left + check.w + 4.0,
+            left + check.w + 8.0,
             check.y,
             24.0 + c.measure(label, 14.0, 400),
-            28.0,
+            32.0,
         );
         let visual = c.button(install, hover(install));
         c.round(visual, 6.0, t.fill);
@@ -272,7 +285,7 @@ pub fn draw(
     if expanded {
         // Consume the first click outside the popup to collapse it.
         hits.push((Rect::new(0.0, 0.0, w, h), "theme"));
-        let menu = Rect::new(right - 164.0, select.y + select.h + 4.0, 164.0, 98.0);
+        let menu = Rect::new(select.x, select.y + select.h + 4.0, select.w, 98.0);
         c.round(menu, 7.0, t.panel);
         c.border(menu, 7.0, t.line, 1.0);
         for (i, (key, label)) in OPTIONS.into_iter().enumerate() {

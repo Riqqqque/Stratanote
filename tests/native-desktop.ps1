@@ -69,11 +69,16 @@ function Send-NoteText([string]$Text) {
         [StratanoteNativeTest]::Send($window, $app.Id, 0x102, [int]$unit, 1)
     }
 }
-function Send-NoteClick([int]$X, [int]$Y) {
+function Send-NoteClick([int]$X, [int]$Y, [switch]$Right) {
     $prior = [StratanoteNativeTest]::SetThreadDpiAwarenessContext([IntPtr](-4))
     try {
         $scale = [StratanoteNativeTest]::GetDpiForWindow($window) / 96.0
         $point = [int][Math]::Round($X * $scale) -bor ([int][Math]::Round($Y * $scale) -shl 16)
+        if ($Right) {
+            [StratanoteNativeTest]::Send($window, $app.Id, 0x204, 2, $point)
+            [StratanoteNativeTest]::Send($window, $app.Id, 0x205, 0, $point)
+            return
+        }
         [StratanoteNativeTest]::Send($window, $app.Id, 0x201, 1, $point)
         [StratanoteNativeTest]::Send($window, $app.Id, 0x202, 0, $point)
     } finally {
@@ -293,20 +298,105 @@ Invoke-NoteCase 'link-picker' {
         Assert-Note 'link restored after undo and create' $homeNote 'First line[[New destination]]'
     }
 }
+Invoke-NoteCase 'motion-preference' {
+    $settingsPath = Join-Path $profileDir 'StratanoteTestConfig\desktop.json'
+    Invoke-TestWindow {
+        Send-NoteKey 188 -Ctrl
+        Send-NoteClick 850 330
+        Wait-NoteState 'motion setting saved' { (Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json).reduce_motion -eq $true }
+        Write-Output 'PASS turn off button movement'
+    }
+    Invoke-TestWindow {
+        Send-NoteKey 188 -Ctrl
+        Send-NoteClick 850 330
+        Wait-NoteState 'motion setting restored' { (Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json).reduce_motion -eq $false }
+        Write-Output 'PASS motion setting persists across restart'
+    }
+}
+Invoke-NoteCase 'right-click' {
+    $folder = Join-Path $vault 'Atlas'
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    [IO.File]::WriteAllText((Join-Path $folder 'Trail.md'), 'Existing')
+    $created = Join-Path $folder 'River.md'
+    Invoke-TestWindow {
+        Send-NoteClick 106 103 -Right
+        Send-NoteKey 13
+        Send-NoteText 'River'
+        Send-NoteKey 13
+        Send-NoteText 'Draft'
+        Assert-Note 'folder menu creates within that folder' $created 'Draft'
+        Send-NoteClick 833 150 -Right
+        Send-NoteKey 13
+        Assert-Note 'editor context undo' $created ''
+        Send-NoteClick 833 150 -Right
+        Send-NoteKey 40
+        Send-NoteKey 40
+        Send-NoteKey 13
+        Assert-Note 'editor context redo' $created 'Draft'
+        Send-NoteClick 322 23 -Right
+        Send-NoteKey 13
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' edit'
+        Assert-Note 'tab context opens the requested note' $homeNote 'First line edit'
+    }
+}
+Invoke-NoteCase 'graph-context' {
+    Invoke-TestWindow {
+        Send-NoteKey 71 -Ctrl
+        Start-Sleep -Milliseconds 180
+        Send-NoteClick 605 305 -Right
+        Send-NoteKey 27
+        foreach ($node in @(@(485,220,'River'),@(1060,260,'Lake'),@(1010,610,'Ocean'))) {
+            Send-NoteClick $node[0] $node[1] -Right
+            Send-NoteClick ($node[0]+34) ($node[1]+19)
+            Send-NoteText $node[2]
+            Send-NoteKey 13
+            Assert-Note "create $($node[2]) without opening editor" (Join-Path $vault ($node[2]+'.md')) ''
+            Start-Sleep -Milliseconds 100
+        }
+        Send-NoteClick 550 360 -Right
+        Send-NoteKey 13
+        Send-NoteText 'Target'
+        Send-NoteKey 13
+        Send-NoteKey 27
+        Assert-Note 'duplicate dot cannot overwrite existing Markdown' $target 'Disposable target'
+        Send-NoteClick 485 220 -Right
+        Send-NoteKey 13
+        Send-NoteClick 1060 260
+        Send-NoteDrag 1060 260 1010 610
+        Send-NoteClick 1010 610
+        Send-NoteClick 485 220
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'context source links to existing note' (Join-Path $vault 'River.md') '[[Lake]]'
+        Assert-Note 'link mode persists for drag' (Join-Path $vault 'Lake.md') '[[Ocean]]'
+        Assert-Note 'link mode persists for clicks after drag' (Join-Path $vault 'Ocean.md') '[[River]]'
+        Send-NoteKey 27
+        Send-NoteClick 485 220
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' downstream'
+        Assert-Note 'Esc returns to click to open' (Join-Path $vault 'River.md') '[[Lake]] downstream'
+    }
+    Invoke-TestWindow {
+        Select-TestNote 'Ocean'
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' reopened'
+        Assert-Note 'graph notes persist on restart' (Join-Path $vault 'Ocean.md') '[[River]] reopened'
+    }
+}
 Invoke-NoteCase 'graph-link' {
     Invoke-TestWindow {
         Send-NoteKey 71 -Ctrl
         Start-Sleep -Milliseconds 160
-        Send-NoteClick 537 103
-        Send-NoteClick 1210 103
+        Send-NoteClick 647 60
+        Send-NoteClick 1210 60
         Send-NoteText 'Field'
         Send-NoteKey 13
-        Send-NoteClick 1210 103
+        Send-NoteClick 1210 60
         Send-NoteText 'Target'
         Send-NoteKey 13
         Send-NoteKey 83 -Ctrl
         Assert-Note 'graph creates a persistent link' $homeNote "First line`n`n[[Target]]"
-        Send-NoteClick 437 103
+        Send-NoteClick 545 60
         Send-NoteText 'Created in graph'
         Assert-Note 'graph creates editable note' (Join-Path $vault 'Untitled.md') 'Created in graph'
     }

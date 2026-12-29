@@ -660,7 +660,7 @@ impl Dialog {
                     } else {
                         400
                     };
-                    lines = wrap(c, s, if check { cw - 24. } else { cw }, 14., weight, false);
+                    lines = wrap(c, s, if check { cw - 28. } else { cw }, 14., weight, false);
                     (LINE * lines.len() as f32 + if check { 4. } else { 0. }, 0.)
                 }
                 Item::Button(_, s) | Item::Danger(_, s) | Item::Primary(_, s) => {
@@ -736,14 +736,15 @@ impl Dialog {
                 t.ink,
             );
         }
-        let over_close = self.close.contains(mx, my);
+        let over_close = self.menu.is_none() && self.close.contains(mx, my);
         let close = c.button(self.close, over_close);
         if over_close {
             c.round(close, 6., t.hover);
         }
         let (cx, cy) = (close.x + close.w * 0.5, close.y + close.h * 0.5);
-        c.line(cx - 4., cy - 4., cx + 4., cy + 4., t.ink, 1.5);
-        c.line(cx + 4., cy - 4., cx - 4., cy + 4., t.ink, 1.5);
+        let close_color = if over_close { t.strong } else { t.sub };
+        c.line(cx - 4., cy - 4., cx + 4., cy + 4., close_color, 1.5);
+        c.line(cx + 4., cy - 4., cx - 4., cy + 4., close_color, 1.5);
         for (n, line) in alerts.into_iter().take(3).enumerate() {
             let color = if self.busy {
                 t.sub
@@ -774,7 +775,17 @@ impl Dialog {
                     break;
                 }
                 if !clipped {
-                    c.clip(self.clip);
+                    // Keep the first and last buttons' animated edges inside
+                    // the paint area without enlarging the scroll hit region.
+                    let mut paint = self.clip;
+                    if self.offset <= 0. {
+                        paint.y -= 3.;
+                        paint.h += 3.;
+                    }
+                    if self.offset >= self.max_offset {
+                        paint.h += 3.;
+                    }
+                    c.clip(paint);
                     clipped = true;
                 }
             }
@@ -800,9 +811,11 @@ impl Dialog {
             let focused = self.focus == Some(i);
             let item = &self.page.items[i];
             let r = match item {
-                Item::Button(..) | Item::Primary(..) | Item::Danger(..) | Item::Select(..) => {
-                    c.button(r, hot)
-                }
+                Item::Button(..)
+                | Item::Primary(..)
+                | Item::Danger(..)
+                | Item::Select(..)
+                | Item::Check(..) => c.button(r, hot),
                 _ => r,
             };
             let left = r.x;
@@ -811,7 +824,7 @@ impl Dialog {
                 Item::Input(_, label, ..) | Item::Area(_, label, ..) | Item::Code(label) => {
                     if lead > 0. {
                         c.clip(Rect::new(left, row_y, cw, lead));
-                        c.text(left, row_y, label, 14., 400, t.ink);
+                        c.text(left, row_y, label, 13., 500, t.ink);
                         c.pop();
                     }
                     self.draw_field(
@@ -832,8 +845,9 @@ impl Dialog {
                         c.centered(r.inset(23., 0.), choice, 13., 400, t.ink);
                     }
                     let x = left + cw - 13.;
-                    c.line(x - 4., r.y + 16., x, r.y + 20., t.ink, 1.4);
-                    c.line(x, r.y + 20., x + 4., r.y + 16., t.ink, 1.4);
+                    let cy = r.y + r.h * 0.5;
+                    c.line(x - 4., cy - 2., x, cy + 2., t.ink, 1.4);
+                    c.line(x, cy + 2., x + 4., cy - 2., t.ink, 1.4);
                 }
                 Item::Picker(_, label, path) => {
                     c.text(left, row_y, label, 13., 500, t.ink);
@@ -851,7 +865,7 @@ impl Dialog {
                         if path.is_some() { t.ink } else { t.dim },
                     );
                     c.pop();
-                    let choose = c.button(Rect::new(left, r.y + 45., 115., 29.), hot);
+                    let choose = c.button(Rect::new(left, r.y + 41., 126., 33.), hot);
                     c.round(choose, 6., if hot { t.selected } else { t.hover });
                     c.centered(choose, "Choose folder", 14., 400, t.ink);
                 }
@@ -870,6 +884,7 @@ impl Dialog {
                     }
                 }
                 Item::Check(id, text, _) => {
+                    let row_y = r.y + (r.h - row_h) * 0.5;
                     let checked = self.fields.get(id).is_some_and(|v| v == "1");
                     let box_r = Rect::new(left + 1., row_y + 4., 16., 16.);
                     c.round(box_r, 4., if checked { t.fill } else { t.input });
@@ -923,7 +938,9 @@ impl Dialog {
                         Item::Danger(..) if t.id == 2 => (0xfde3e3, 0x982423),
                         Item::Danger(..) => (0x3e2b2c, 0xffb6b6),
                         _ if self.results.is_some() => (
-                            if self.results == Some(i) || hot {
+                            if self.results == Some(i) {
+                                t.selected
+                            } else if hot {
                                 t.hover
                             } else {
                                 t.panel
@@ -982,13 +999,14 @@ impl Dialog {
             if let Item::Select(_, _, options) = &self.page.items[i] {
                 let field = self.hits[i].rect;
                 let height = 34. * options.len() as f32;
-                let y = (field.y + field.h + 3.).min(self.card.y + self.card.h - height - 8.);
+                let y = (field.y + field.h + 7.).min(self.card.y + self.card.h - height - 12.);
                 self.popup = Rect::new(field.x, y, field.w, height);
-                c.round(self.popup, 6., t.input);
-                c.border(self.popup, 6., t.accent, 1.);
-                c.clip(self.popup);
+                let panel = Rect::new(field.x, y - 4., field.w, height + 8.);
+                c.round(panel, 7., t.input);
+                c.border(panel, 7., t.accent, 1.);
+                c.clip(panel);
                 for (n, (_, name)) in options.iter().enumerate() {
-                    let row = Rect::new(field.x + 2., y + n as f32 * 34. + 1., field.w - 4., 32.);
+                    let row = Rect::new(field.x + 4., y + n as f32 * 34., field.w - 8., 34.);
                     let hot = row.contains(mx, my);
                     let row = c.button(row, hot);
                     if n == selected || hot {
@@ -1030,7 +1048,7 @@ impl Dialog {
         c.border(
             r,
             6.,
-            if focused && self.keyboard {
+            if focused && !self.busy {
                 t.accent
             } else {
                 t.line

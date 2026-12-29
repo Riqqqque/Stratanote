@@ -123,6 +123,34 @@ fn graph_links_are_scoped_persistent_and_undoable_from_the_source() {
 }
 
 #[test]
+fn graph_creation_rechecks_permissions_and_routes_shared_notes_only_to_the_owner_worker() {
+    let mut a = notes();
+    a.graph_mode(false);
+    let attempt = |app: &mut App, name: &str| {
+        app.show(
+            Form::GraphNote(350., 320.),
+            "Graph",
+            vec![
+                Item::Input("path".into(), "Name".into(), name.into(), false),
+                Item::Primary("create".into(), "Add".into()),
+            ],
+        );
+        app.submit("create");
+        assert!(!app.dialog.as_ref().unwrap().error.is_empty());
+        assert_eq!(app.ws.paths.len(), 4);
+        assert!(app.mode == Mode::Graph);
+    };
+    attempt(&mut a, "Read only");
+    a.ws.readonly = false;
+    attempt(&mut a, "Editor");
+    a.ws.owner = true;
+    attempt(&mut a, "Hill");
+    attempt(&mut a, "Unsafe#name");
+    // A missing service must not create a local substitute.
+    attempt(&mut a, "Offline");
+}
+
+#[test]
 fn readonly_graph_and_link_picker_cannot_edit() {
     let mut a = notes();
     a.action("link", "");

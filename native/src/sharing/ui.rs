@@ -353,6 +353,7 @@ impl Worker {
         path: String,
         text: String,
         invite: bool,
+        point: Option<(f32, f32)>,
     ) -> Result<()> {
         if self.current()?.snapshot().kind != "owner" || !valid_note_name(&path) {
             return Err("Choose a valid Markdown name in your own workspace.".into());
@@ -372,7 +373,7 @@ impl Worker {
                 if let Some(s) = w.session.as_mut() {
                     s.cache.paused = false;
                 }
-                w.created = Some((path, invite));
+                w.created = Some((path, invite, point));
                 w.schedule(0);
                 w.commit()?;
                 if !invite {
@@ -840,7 +841,7 @@ impl Worker {
                 let Screen::Publish(text)=&self.screen else{return Err(invalid.into())};
                 let mut path=required(&values,"path","a note name")?;
                 if !path.to_ascii_lowercase().ends_with(".md"){path.push_str(".md")}
-                self.create_on_server(path,text.clone(),true)?;
+                self.create_on_server(path,text.clone(),true,None)?;
             }
             "quick_invite" if self.active => self.invite_note(&required(&values,"path","a note")?)?,
             "owner" if self.session.is_none() => self.page(
@@ -963,7 +964,7 @@ impl Worker {
                     return Err("Enter a relative Markdown path.".into());
                 }
                 let text = values.get("text").ok_or("Missing Markdown text.")?;
-                self.create_on_server(path,text.clone(),false)?;
+                self.create_on_server(path,text.clone(),false,None)?;
             }
             "history" => {
                 let mut items = vec![back()];

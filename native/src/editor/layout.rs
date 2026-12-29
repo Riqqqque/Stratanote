@@ -342,14 +342,16 @@ impl Editor {
         c.clip(bounds);
         for (i, name) in items.iter().enumerate() {
             let r = Rect::new(x + 4., y + 4. + 27. * i as f32, w - 8., 27.);
+            let hot = self.hover.is_some_and(|(x, y)| r.contains(x, y));
+            let r = c.button(r, hot);
             let selected = menu.selected == menu.first + i;
             if selected {
                 c.round(r, 4., t.selected)
-            } else if self.hover.is_some_and(|(x, y)| r.contains(x, y)) {
+            } else if hot {
                 c.round(r, 4., t.hover)
             }
             let label_x = r.x + 9.;
-            let top = r.y + 5.;
+            let top = r.y + (r.h - 16.8) * 0.5;
             let query = &menu.query;
             let matched = if query.is_empty() || !query.is_ascii() {
                 None

@@ -147,7 +147,7 @@ struct Worker {
     due: Option<Instant>,
     status: String,
     screen: Screen,
-    created: Option<(String, bool)>,
+    created: Option<(String, bool, Option<(f32, f32)>)>,
 }
 
 impl Worker {
@@ -220,6 +220,12 @@ impl Worker {
                 self.action("pause", Fields::new())?;
                 self.emit(Event::BrowseProjects);
             }
+            Command::GraphNote(path, x, y) => {
+                if self.working || !self.active {
+                    return Err("Wait for the shared workspace to finish updating.".into());
+                }
+                self.create_on_server(path, String::new(), false, Some((x, y)))?;
+            }
             Command::Action(id, _) if id == "quick_new" => {
                 if self.working || self.created.is_some() {
                     return Err("Please wait for the current request.".into());
@@ -231,7 +237,7 @@ impl Worker {
                 // includes them, and add still rejects simultaneous collisions.
                 self.call(Lane::Action, "vault", json!({}), |w, vault| {
                     let path = next_server_note(&vault, &w.current()?.snapshot().id)?;
-                    w.create_on_server(path, String::new(), false)
+                    w.create_on_server(path, String::new(), false, None)
                 })?;
             }
             Command::Action(id, fields) if self.open && !self.working => {
@@ -523,16 +529,16 @@ impl Worker {
         } else if !self.active {
             self.announce();
         }
-        if let Some((path, invite)) = self.created.take() {
+        if let Some((path, invite, point)) = self.created.take() {
             if self.current()?.snapshot().note(&path).is_some() {
-                self.emit(Event::FocusShared(path.clone()));
+                self.emit(Event::FocusShared(path.clone(), point));
                 if invite && self.open {
                     self.invite_note(&path)?;
                 }
             } else {
                 // A snapshot requested before the add can arrive after it.
                 if self.due.is_some() {
-                    self.created = Some((path, invite));
+                    self.created = Some((path, invite, point));
                 } else {
                     self.error("The new shared note is no longer available.".into());
                 }

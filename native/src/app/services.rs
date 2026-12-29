@@ -236,7 +236,11 @@ impl App {
             }
             Event::Status(s) => self.workers.get_mut(&k).unwrap().status = s,
             Event::Rescan => self.reload()?,
-            Event::FocusShared(path) if self.ws.shared => self.open(&path),
+            Event::FocusShared(path, Some((x, y))) if self.ws.shared && self.mode != Mode::Note => {
+                self.refresh_graph();
+                self.graph.place(&path, x, y);
+            }
+            Event::FocusShared(path, None) if self.ws.shared => self.open(&path),
             Event::Shared(name, editable, owner, mut notes) => {
                 for (p, text) in &self.pending {
                     if let Some(existing) = notes.get_mut(p) {

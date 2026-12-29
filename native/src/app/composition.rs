@@ -90,7 +90,7 @@ impl App {
         }
     }
     pub fn drop_photos(&mut self, paths: Result<Vec<std::path::PathBuf>>, x: f32, y: f32) {
-        if self.dialog.is_some() || self.settings {
+        if self.dialog.is_some() || self.settings || self.menu.is_some() {
             return;
         }
         if let Err(err) = self.import_drop(paths, x, y) {

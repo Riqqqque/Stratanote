@@ -1,6 +1,7 @@
 use super::*;
 impl App {
     pub(super) fn show(&mut self, form: Form, title: &str, items: Vec<Item>) {
+        self.menu = None;
         self.cancel_drag();
         self.dismiss();
         self.settings = false;
@@ -79,7 +80,10 @@ impl App {
         }
     }
     fn create(&mut self, p: &str) -> Result<()> {
-        let path = valid_name(p)?;
+        self.create_at(p, None)
+    }
+    fn create_at(&mut self, p: &str, position: Option<(f32, f32)>) -> Result<()> {
+        let path = valid_name(p.trim())?;
         if self
             .ws
             .paths
@@ -88,11 +92,28 @@ impl App {
         {
             return Err("This note already exists.".into());
         }
+        if self.ws.partial || !self.can_create() || self.ws.readonly {
+            return Err("Wait for indexing or open a writable notebook.".into());
+        }
+        if let (true, Some((x, y))) = (self.ws.shared, position) {
+            self.send(Service::Sharing, Command::GraphNote(path, x, y))?;
+            self.dismiss();
+            return Ok(());
+        }
         self.ws
             .change([(path.clone(), Some(String::new()))].into())?;
         self.dismiss();
         self.tree.rebuild(&self.ws);
-        self.open(&path);
+        if let Some((x, y)) = position {
+            if self.active.is_empty() {
+                self.load_tab(&path);
+            }
+            self.refresh_graph();
+            self.graph.place(&path, x, y);
+            self.focus = Focus::Graph;
+        } else {
+            self.open(&path);
+        }
         self.notify_sync();
         Ok(())
     }
@@ -159,6 +180,14 @@ impl App {
                 self.insert_link(&source, &target)?;
             }
             Form::New => self.create(&fields["path"])?,
+            Form::InFolder(folder) => {
+                let name = fields["path"].trim();
+                if name.contains(['/', '\\']) || name.is_empty() {
+                    return Err("Enter a note name without slashes.".into());
+                }
+                self.create(&format!("{folder}/{name}"))?;
+            }
+            Form::GraphNote(x, y) => self.create_at(&fields["path"], Some((x, y)))?,
             Form::Options(p) => {
                 self.dismiss();
                 self.run(id, &p)?
@@ -212,8 +241,14 @@ impl App {
                         }
                     }
                     self.dismiss();
+                    if self.active == path {
+                        self.active = new.clone();
+                        self.prefs.active.insert(self.ws.root.clone(), new.clone());
+                    }
                     self.refresh();
-                    self.open(&new);
+                    if self.mode != Mode::Graph {
+                        self.open(&new);
+                    }
                 } else {
                     self.ws.change([(path.clone(), None)].into())?;
                     self.dismiss();
@@ -486,6 +521,13 @@ impl App {
             "sync" => self.service(Service::Sync)?,
             "backup" => self.service(Service::Backup)?,
             "sharing" => self.service(Service::Sharing)?,
+            "animations" => {
+                self.prefs.reduce_motion = !self.prefs.reduce_motion;
+                if let Err(e) = self.prefs.save() {
+                    self.prefs.reduce_motion = !self.prefs.reduce_motion;
+                    return Err(e);
+                }
+            }
             "auto" if updates::configured() => {
                 self.prefs.auto = !self.prefs.auto;
                 if let Err(error) = self.prefs.save() {
@@ -514,6 +556,10 @@ impl App {
     }
     pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) {
         self.reset_caret();
+        if self.menu.is_some() {
+            self.menu_key(vk);
+            return;
+        }
         if self.dragging_photo() {
             if vk == 27 {
                 self.cancel_drag()
@@ -544,6 +590,10 @@ impl App {
                 }
                 _ => (),
             }
+            return;
+        }
+        if vk == 27 && self.graph.linking() && self.mode != Mode::Note {
+            self.graph.stop_link();
             return;
         }
         let cmd = match (vk, ctrl) {
@@ -626,7 +676,7 @@ impl App {
         self.tree.rebuild(&self.ws)
     }
     pub fn insert(&mut self, s: &str) {
-        if self.dragging_photo() {
+        if self.menu.is_some() || self.dragging_photo() {
             return;
         }
         self.reset_caret();
