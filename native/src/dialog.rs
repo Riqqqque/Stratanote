@@ -954,13 +954,21 @@ impl Dialog {
                         c.border(r, 6., t.accent, 1.);
                     }
                     let label = r.inset(8., 0.);
+                    let align = if self.results.is_some()
+                        || lines.len() > 1
+                        || matches!(item,Item::Button(id,_) if id.parse::<usize>().is_ok())
+                    {
+                        Canvas::left
+                    } else {
+                        Canvas::centered
+                    };
                     if lines.is_empty() {
-                        c.centered(label, s, 14., 400, fg);
+                        align(c, label, s, 14., 400, fg);
                     }
                     let y = label.y + (label.h - LINE * lines.len() as f32) * 0.5;
                     for (n, line) in lines.into_iter().enumerate() {
                         let bounds = Rect::new(label.x, y + n as f32 * LINE, label.w, LINE);
-                        c.centered(bounds, s[line].trim_end(), 14., 400, fg);
+                        align(c, bounds, s[line].trim_end(), 14., 400, fg);
                     }
                 }
             }

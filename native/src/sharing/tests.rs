@@ -184,7 +184,7 @@ fn offline_worker_journals_before_ack_and_refuses_stale_conflict_decisions() {
     };
     w.finish(failed(0)).unwrap();
     assert!(
-        matches!(events.try_recv(),Ok(Event::Shared(_,true,false,notes)) if notes[PATH]=="base")
+        matches!(events.try_recv(),Ok(Event::Shared(_,true,false,notes,_)) if notes[PATH]=="base")
     );
     w.command(Command::Edit(PATH.into(), "base".into(), "mine".into()))
         .unwrap();

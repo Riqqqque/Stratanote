@@ -1,5 +1,6 @@
 //! Note graph in logical pixels. The window drives one simulation step per
 //! visible animation tick. A settled graph only repaints in response to input.
+mod positions;
 use crate::draw::{Canvas, Rect, Theme};
 use crate::icons::{self, Icon};
 use std::collections::{HashMap, HashSet};
@@ -618,6 +619,7 @@ struct Drag {
 
 #[derive(Default)]
 pub struct Graph {
+    saved: positions::Store,
     topology: Topology,
     active: String,
     local: bool,
@@ -706,6 +708,7 @@ impl Graph {
     }
 
     fn rebuild(&mut self, reset: bool) {
+        self.saved.load();
         // Preserve coordinates, including user pins, when filtering or changing scope.
         for (node, point) in self.nodes.drain(..).zip(self.layout.points.drain(..)) {
             self.hidden.insert(node.path, point);
@@ -758,9 +761,12 @@ impl Graph {
                 neighbors: Vec::new(),
                 label_width: [0.; 3],
             });
-            self.layout
-                .points
-                .push(self.hidden.remove(p).unwrap_or_else(|| Point::seed(i)));
+            self.layout.points.push(
+                self.hidden
+                    .remove(p)
+                    .or_else(|| self.saved.point(p))
+                    .unwrap_or_else(|| Point::seed(i)),
+            );
         }
         if !self.hidden.is_empty() {
             let present: HashSet<_> = paths.iter().collect();
@@ -794,6 +800,9 @@ impl Graph {
             if self.pairs.len() == 1 { "" } else { "s" }
         );
         self.view.fitting |= reset || cold;
+        if reset || cold {
+            self.restore_camera();
+        }
         self.view.fit(&self.layout.points);
         self.layout.restart(&self.pairs, cold || reset);
     }
@@ -872,6 +881,7 @@ impl Graph {
     }
 
     pub fn fit(&mut self) {
+        self.clear_camera();
         self.view.fitting = true;
         self.view.fit(&self.layout.points);
         self.hover = None;
@@ -955,6 +965,7 @@ impl Graph {
             pinned: true,
             ..Point::default()
         };
+        self.remember_view(Some(i));
         self.focus = Some(i);
         self.hover = None;
         self.pointer = None;
@@ -1089,6 +1100,8 @@ impl Graph {
             self.hover = d.index;
             d.x = x;
             d.y = y;
+            let index = d.index;
+            self.remember_view(index);
             return true;
         }
         let hot = self.tool(x, y);
@@ -1137,6 +1150,7 @@ impl Graph {
         }
         self.view
             .scale(x, y, (delta as f64 * 0.0016).clamp(-0.4, 0.4).exp());
+        self.remember_view(None);
         self.hover = self.hit(x, y);
     }
     pub fn insert(&mut self, text: &str) {
@@ -1228,6 +1242,7 @@ impl Graph {
             _ => return None,
         }
         self.view.fitting = false;
+        self.remember_view(None);
         None
     }
 
@@ -1487,53 +1502,59 @@ impl Graph {
             if focused && self.keyboard && !self.filter.focused {
                 c.border(area, 0.0, t.fill, 1.0);
             }
-            let label;
-            let status = if self.linking()
-                && self
-                    .hover
-                    .is_some_and(|i| self.nodes[i].path.starts_with('?'))
-            {
-                "Choose an existing note"
-            } else if let Linking::Destination(from) = &self.linking {
-                label = format!("Choose destination · From {} · Esc to stop", name(from));
-                &label
-            } else if self.linking() {
-                "Linking on · Click two notes or drag between them · Esc to stop"
-            } else if let Some(i) = self.hover {
-                let p = &self.nodes[i].path;
-                if p.starts_with('?') {
-                    label = format!("Unresolved · {}", name(p));
-                    label.as_str()
-                } else {
-                    name(p)
-                }
-            } else if self.can_create && area.w >= 405. && !self.nodes.is_empty() {
-                label = format!(
-                    "{}    ·    Right-click empty space to add a note",
-                    self.summary
-                );
-                &label
-            } else {
-                &self.summary
-            };
-            c.clip(Rect::new(
-                r.x + 14.0,
-                r.y + r.h - 28.0,
-                (r.w - 28.0).max(0.),
-                24.0,
-            ));
-            c.text(
-                r.x + 14.0,
-                r.y + r.h - 25.0,
-                status,
-                12.0,
-                400,
-                if self.linking() { t.accent } else { t.dim },
-            );
-            c.pop();
             c.pop();
         }
         self.draw_tools(c, t, focused);
+        c.pop();
+    }
+
+    pub fn draw_status(&self, c: &Canvas, t: Theme, r: Rect) {
+        let label;
+        let status = if self.linking()
+            && self
+                .hover
+                .is_some_and(|i| self.nodes[i].path.starts_with('?'))
+        {
+            "Choose an existing note"
+        } else if let Linking::Destination(from) = &self.linking {
+            label = format!("Choose destination · From {} · Esc to stop", name(from));
+            &label
+        } else if self.linking() {
+            if r.w >= 365. {
+                "Linking on · Click two notes or drag between them · Esc to stop"
+            } else {
+                "Linking on · Esc to stop"
+            }
+        } else if let Some(i) = self.hover {
+            let p = &self.nodes[i].path;
+            if p.starts_with('?') {
+                label = format!("Unresolved · {}", name(p));
+                &label
+            } else {
+                name(p)
+            }
+        } else if self.can_create && !self.nodes.is_empty() {
+            label = format!(
+                "{}    ·    Right-click empty space to add a note",
+                self.summary
+            );
+            if c.measure(&label, 12., 400) <= r.w {
+                &label
+            } else {
+                &self.summary
+            }
+        } else {
+            &self.summary
+        };
+        c.clip(r);
+        c.text(
+            r.x,
+            r.y + 5.,
+            status,
+            12.,
+            400,
+            if self.linking() { t.accent } else { t.dim },
+        );
         c.pop();
     }
 

@@ -271,7 +271,15 @@ impl Fixture {
                 reader.read_exact(&mut bytes).unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 let mut notes = state.lock().unwrap();
-                let reply = if first.starts_with("POST /api/wait ") {
+                let reply = if first.starts_with("POST /api/members ") {
+                    json!({"members":[{"id":"guest","kind":"friend","role":"read","name":"Fixture","paths":["Server.md"],"secret":"do not forward"}]})
+                } else if first.starts_with("POST /api/revoke ") {
+                    assert_eq!(body["id"],"guest");
+                    json!({})
+                } else if first.starts_with("POST /api/invite ") {
+                    assert_eq!(body,json!({"paths":["Server.md"],"role":"read","ttl":86400,"revisions":{"Server.md":1}}));
+                    json!({"id":"invite","link":format!("http://{server}/#invite=synthetic"),"expires":1234})
+                } else if first.starts_with("POST /api/wait ") {
                     assert_eq!(body["vault"], true);
                     json!({"changed": false})
                 } else {
@@ -337,6 +345,39 @@ impl Drop for Fixture {
             let _ = fs::remove_dir_all(&self.folder);
         }
     }
+}
+
+#[test]
+fn mcp_sharing_checks_owner_revisions_and_filters_results() {
+    let f = Fixture::new();
+    let mut cfg = Config {
+        root: f.root().into(),
+        server: Server::new(&format!("http://{}", f.server), "synthetic-key").unwrap(),
+        id: OWNER.into(),
+        paused: false,
+        base: Default::default(),
+    };
+    cfg.save().unwrap();
+    let mut notes = Local::from([("Server.md".into(), "download".into())]);
+    let call =
+        |action: &str, id: &str, n: &Local| manage(f.root(), action, "Server.md", "read", id, n);
+    assert_eq!(call("sync_status", "", &notes).unwrap()["inSync"], true);
+    let members = call("list_access", "", &notes).unwrap();
+    assert_eq!(members["members"][0]["id"], "guest");
+    assert!(members["members"][0].get("secret").is_none());
+    assert!(call("revoke_access", OWNER, &notes).is_err());
+    assert!(call("revoke_access", "guest", &notes).is_ok());
+    let invite = call("invite_friend", "", &notes).unwrap();
+    assert_eq!(invite["id"], "invite");
+    assert!(invite.get("link").is_none());
+    notes.insert("Server.md".into(), "pending edit".into());
+    assert!(call("invite_friend", "", &notes).is_err());
+    cfg.id = "changed".into();
+    cfg.save().unwrap();
+    assert!(call("list_access", "", &notes).is_err());
+    cfg.paused = true;
+    cfg.save().unwrap();
+    assert!(call("sync_status", "", &notes).is_err());
 }
 
 struct Device {

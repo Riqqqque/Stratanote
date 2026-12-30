@@ -204,3 +204,99 @@ impl Remote {
         Ok(Update { cursor, plan })
     }
 }
+
+// Only the installed policy may enable these owner actions. The MCP client
+// cannot choose the endpoint, supply credentials, or request arbitrary API calls.
+pub(crate) fn manage(
+    root: &str,
+    action: &str,
+    path: &str,
+    role: &str,
+    id: &str,
+    notes: &Local,
+) -> std::result::Result<serde_json::Value, String> {
+    use serde_json::{json, Value};
+    let cfg = Config::load(root)?
+        .filter(|c| !c.paused)
+        .ok_or("This notebook needs an active owner connection.")?;
+    let remote = Remote::new().map_err(|e| e.message())?;
+    let snapshot = remote
+        .snapshot(&cfg.server, Some(&cfg.id))
+        .map_err(|e| e.message())?;
+    let post = |method: &str, args: Value| -> std::result::Result<Value, String> {
+        remote
+            .post(&cfg.server, method, args.to_string().into_bytes())
+            .map_err(|e| e.message())
+    };
+    match action {
+        "sync_status" => {
+            let mut pending = notes.len();
+            let mut remote_only = 0;
+            for note in &snapshot.notes {
+                if let Some(text) = &note.text {
+                    match notes.get(&note.path) {
+                        Some(local) if text == local => pending -= 1,
+                        None => remote_only += 1,
+                        _ => (),
+                    }
+                }
+            }
+            Ok(
+                json!({"localMissingOrDifferentOnServer":pending,"onlyOnServer":remote_only,"inSync":pending==0&&remote_only==0}),
+            )
+        }
+        "list_access" | "revoke_access" => {
+            let response = post("members", json!({}))?;
+            let members = response["members"]
+                .as_array()
+                .ok_or("Invalid server membership response.")?;
+            if action == "revoke_access" {
+                if !members
+                    .iter()
+                    .any(|m| m["id"] == id && m["kind"] != "owner")
+                {
+                    return Err("No such member or invitation.".into());
+                }
+                post("revoke", json!({"id":id}))?;
+                return Ok(json!({"revoked":id}));
+            }
+            Ok(
+                json!({"members":members.iter().map(|m|json!({"id":m["id"],"kind":m["kind"],"name":m["name"],"paths":m["paths"],"role":m["role"],"expires":m["expires"]})).collect::<Vec<_>>()}),
+            )
+        }
+        "invite_friend" => {
+            let local = notes.get(path).ok_or("Unknown local note.")?;
+            let current = snapshot
+                .notes
+                .iter()
+                .find(|n| n.path == path && n.text.as_ref() == Some(local))
+                .ok_or("Sync this exact note first.")?;
+            let response = post(
+                "invite",
+                json!({"paths":[path],"role":role,"revisions":{(path):current.rev},"ttl":86400}),
+            )?;
+            let link = response["link"]
+                .as_str()
+                .ok_or("Missing link. Check pending invitations.")?;
+            let expected = format!("{}/#invite=", cfg.server.endpoint.trim_end_matches('/'));
+            if !link.strip_prefix(&expected).is_some_and(|code| {
+                !code.is_empty()
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            }) || !crate::platform::copy_invitation(link)
+            {
+                if let Some(invite) = response["id"].as_str() {
+                    post("revoke", json!({"id":invite}))
+                        .map_err(|_| "Could not copy or revoke. Review pending invitations.")?;
+                }
+                return Err(
+                    "Could not copy a verified invitation. Check your connection and clipboard."
+                        .into(),
+                );
+            }
+            Ok(json!({"id":response["id"],"expires":response["expires"],"copied":true}))
+        }
+        _ => Err("Unsupported sharing action.".into()),
+    }
+}

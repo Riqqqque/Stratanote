@@ -3,41 +3,10 @@ use crate::graph::GraphAction;
 
 impl App {
     fn link_text(&self, source: &str, target: &str, label: &str) -> Result<String> {
-        if self.ws.partial
-            || self.ws.readonly
-            || source == target
-            || !self.ws.index.notes.contains_key(source)
-            || !self.ws.index.notes.contains_key(target)
-        {
-            return Err("Choose two different notes in this notebook.".into());
+        if self.ws.partial || self.ws.readonly {
+            return Err("Choose a writable notebook and wait for indexing.".into());
         }
-        if target.contains(['[', ']', '#', '|', '\n', '\r']) {
-            return Err("Rename the destination to remove special link characters.".into());
-        }
-        if label.contains(['[', ']', '|', '\n', '\r']) {
-            return Err(
-                "Select plain text on one line or place the cursor where the link should go."
-                    .into(),
-            );
-        }
-        let name = stem(target);
-        // An alias or duplicate title can shadow a root-level file.
-        let mut key = if stem(name) != name {
-            target.into()
-        } else {
-            name.to_owned()
-        };
-        if self.ws.index.resolve(source, &key) != [target] {
-            key = format!("/{target}");
-        }
-        if self.ws.index.resolve(source, &key) != [target] {
-            return Err("This path is ambiguous. Rename the destination first.".into());
-        }
-        Ok(if label.is_empty() {
-            format!("[[{key}]]")
-        } else {
-            format!("[[{key}|{label}]]")
-        })
+        self.ws.index.wiki_link(source, target, label)
     }
     pub(super) fn insert_link(&mut self, source: &str, target: &str) -> Result<()> {
         let label = self

@@ -303,6 +303,7 @@ impl Worker {
             s.snapshot().can_edit(),
             s.snapshot().kind == "owner",
             s.visible(),
+            format!("shared:{}\0{}", s.endpoint, s.snapshot().id),
         ));
         self.refresh_home();
     }

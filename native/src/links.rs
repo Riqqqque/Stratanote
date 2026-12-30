@@ -337,6 +337,45 @@ pub struct Index {
 }
 
 impl Index {
+    pub(crate) fn wiki_link(
+        &self,
+        source: &str,
+        target: &str,
+        label: &str,
+    ) -> Result<String, String> {
+        if source == target || !self.notes.contains_key(source) || !self.notes.contains_key(target)
+        {
+            return Err("Choose two different notes in this notebook.".into());
+        }
+        if target.contains(['[', ']', '#', '|', '\n', '\r']) {
+            return Err("Rename the destination to remove special link characters.".into());
+        }
+        if label.contains(['[', ']', '|', '\n', '\r']) {
+            return Err(
+                "Select plain text on one line or place the cursor where the link should go."
+                    .into(),
+            );
+        }
+        let name = stem(target);
+        // An alias or duplicate title can shadow a root-level file.
+        let mut key = if stem(name) != name {
+            target.into()
+        } else {
+            name.to_owned()
+        };
+        if self.resolve(source, &key) != [target] {
+            key = format!("/{target}");
+        }
+        if self.resolve(source, &key) != [target] {
+            return Err("This path is ambiguous. Rename the destination first.".into());
+        }
+        Ok(if label.is_empty() {
+            format!("[[{key}]]")
+        } else {
+            format!("[[{key}|{label}]]")
+        })
+    }
+
     pub fn set(&mut self, path: &str, text: &str) {
         self.set_text(path, Cow::Borrowed(text))
     }

@@ -279,6 +279,102 @@ fn fresh_folder(documents: &Path) -> Result<PathBuf> {
 }
 
 impl Vault {
+    pub(crate) fn folders(&self) -> Result<Vec<String>> {
+        self.run(|root| {
+            if collection(root)? {
+                return Err("Choose one project.".into());
+            }
+            let mut stack = vec![root.to_path_buf()];
+            let mut names = vec![];
+            while let Some(dir) = stack.pop() {
+                for item in fs::read_dir(dir).map_err(error)? {
+                    let item = item.map_err(error)?;
+                    let m = item.metadata().map_err(error)?;
+                    if !m.is_dir()
+                        || hidden(&m)
+                        || reparse(&m)
+                        || !item.file_name().to_str().is_some_and(valid_part)
+                    {
+                        continue;
+                    }
+                    let path = item.path();
+                    if collection(&path)? {
+                        continue;
+                    }
+                    names.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                    stack.push(path)
+                }
+            }
+            names.sort();
+            Ok(names)
+        })
+    }
+
+    pub(crate) fn folder(&self, relative: &str, create: bool) -> Result<()> {
+        self.run(|root| {
+            if !relative.split('/').all(valid_part) {
+                return Err("Invalid folder path.".into());
+            }
+            let dir = note_path(root, &format!("{relative}/check.md"), create)?;
+            if !create {
+                fs::remove_dir(dir.parent().unwrap()).map_err(error)?;
+            }
+            Ok(())
+        })
+    }
+
+    // Read a batch under the same journal lock used by the editor and MCP.
+    // A renamed directory or a case-only rename needs a fresh catalog.
+    pub(crate) fn external_notes(
+        &self,
+        paths: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<Vec<(String, Option<String>)>>> {
+        self.run(|root| {
+            let journal = Journal::acquire(root)?;
+            journal.ensure_clean()?;
+            let mut result = Vec::new();
+            for name in paths {
+                let mut current = root.to_path_buf();
+                let mut visible = true;
+                for part in name.split('/') {
+                    if !valid_part(part) || collection(&current)? {
+                        visible = false;
+                        break;
+                    }
+                    current.push(part);
+                    match fs::symlink_metadata(&current) {
+                        Ok(m) if reparse(&m) || hidden(&m) => {
+                            visible = false;
+                            break;
+                        }
+                        Ok(m) if m.is_dir() && current == root.join(name) => return Ok(None),
+                        Ok(_) => (),
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            visible = false;
+                            break;
+                        }
+                        Err(e) => return Err(error(e)),
+                    }
+                }
+                if !valid_note_name(name) {
+                    continue;
+                }
+                let text = if visible {
+                    read_utf8(name, &current)?
+                } else {
+                    None
+                };
+                result.push((name.clone(), text));
+            }
+            Ok(Some(result))
+        })
+    }
+
     pub fn catalog(&self) -> Result<Vec<String>> {
         self.run(|root| {
             let mut paths = vec![];

@@ -118,6 +118,7 @@ impl Scan {
 }
 #[derive(Default)]
 pub struct Workspace {
+    pub live: Option<crate::watch::Live>,
     pub vault: Vault,
     pub root: String,
     pub index: Index,
@@ -156,6 +157,7 @@ impl Workspace {
     }
     fn load(root: String, vault: Vault, last: &BTreeMap<String, String>) -> Result<Self> {
         let mut ws = Self {
+            live: crate::watch::Live::start(&root).ok(),
             root,
             vault,
             ..Default::default()
@@ -240,6 +242,53 @@ impl Workspace {
                 .chain(&self.retired_titles)
                 .chain(&previous),
         ))
+    }
+
+    pub fn external_changes(&mut self, batch: &crate::watch::Batch) -> Result<bool> {
+        if self.shared || self.root.is_empty() || self.partial {
+            return Ok(false);
+        }
+        let full = batch.rescan
+            || batch.paths.iter().any(|p| {
+                if storage::valid_note_name(p) {
+                    if self.index.notes.contains_key(p) {
+                        return false;
+                    }
+                    let lower = p.to_lowercase();
+                    self.paths.iter().any(|old| old.to_lowercase() == lower)
+                } else {
+                    let prefix = format!("{p}/");
+                    self.paths.iter().any(|old| old.starts_with(&prefix))
+                }
+            });
+        if !full {
+            if let Some(changes) = self.vault.external_notes(&batch.paths)? {
+                let mut changed = false;
+                let mut structural = false;
+                for (path, text) in changes {
+                    let was = self.index.notes.get(&path);
+                    if self.dirty.contains_key(&path) || was == text.as_ref() {
+                        continue;
+                    }
+                    changed = true;
+                    structural |= was.is_some() != text.is_some();
+                    if let Some(text) = text {
+                        self.index.set_owned(&path, text)
+                    } else {
+                        if title(&path).to_ascii_lowercase().starts_with("untitled") {
+                            self.retired_titles.insert(path.clone());
+                        }
+                        self.index.remove(&path)
+                    }
+                }
+                if structural {
+                    self.rebuild()
+                }
+                return Ok(changed);
+            }
+        }
+        self.reload()?;
+        Ok(true)
     }
 
     pub fn reload(&mut self) -> Result<()> {

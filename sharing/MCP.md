@@ -1,5 +1,34 @@
 # Connect a local MCP client
 
+## Local Windows notebooks
+
+The native Windows build from 0.1.6 supports a separate stdio mode. Use the full path to the native executable as the command, with two arguments, `--mcp` and the absolute path to a private UTF-8 JSON policy. Keep the policy outside the notebook, repository and shared folders. Each client process runs under your Windows account. Nothing listens on a network port. Starting the server and listing projects only read grant metadata.
+
+```json
+{
+  "projects": [
+    { "id": "reference", "root": "C:\\Notes\\Reference", "access": "read" },
+    { "id": "writing", "root": "C:\\Notes\\Writing", "access": "edit" }
+  ]
+}
+```
+
+Choose independent, non-overlapping notebook folders. A grant includes the entire Markdown tree under its root, including subfolders, visible history and trash. Use dedicated projects for private notes. Specify one of these access levels for each project.
+
+- **read** allows listing and searching notes and folders, reading Markdown, backlinks, graph data, the trash list and saved versions.
+- **edit** adds creation, edits, wiki links, moves, recoverable deletion, restore, undo, folder creation and empty-folder removal. Agents can also pin or unpin dots and change graph framing.
+- **manage** with **"sharing": true** additionally allows listing members, inviting a friend to a single synchronized note and revoking grants via the active owner connection. Sharing is off when omitted. Enabling sharing also allows checking sync status. Invitations require the exact local and remote note contents to match. The one-day link replaces the Windows clipboard contents. The tool returns metadata only and never sends the link. Keep approvals enabled for destructive and sharing actions.
+
+A global client configuration gives every session using it the same authority. Use distinct policy files to separate clients. An MCP policy limits calls through this interface only. It cannot restrict an agent that already has separate Windows filesystem access. Edit or remove a project entry to change access. Each call checks the current policy. Restart the client session to refresh its advertised tool list.
+
+Start with `list_projects`, then `list_notes` and `read_note`. Use exact relative Markdown paths with forward slashes. Reuse the returned `rev` when editing. On a conflict, read and merge before retrying. A move rewrites resolved wiki links through the desktop index. Local history stores distinct earlier contents per path under Windows account protection. It is separate from server history and backup. Moving a note leaves earlier versions under its old path. Trash restoration never overwrites another file.
+
+Local edits use the desktop storage and recovery code and may sync through an existing desktop connection. A local write alone does not confirm synchronization or backup. Refocus the app or press F5 to refresh after external changes. Graph positions require a desktop version with saved layout support. The tools operate on notebooks and sharing, without general UI automation, unrestricted filesystem commands, server configuration or account keys.
+
+Run `npm run desktop` and then `node --test --test-concurrency=1 tests/native-mcp.mjs` on Windows for isolated native bridge checks.
+
+## Shared notes with a dedicated agent identity
+
 The optional bridge runs as a child process of your MCP client. It speaks JSON-RPC over standard input and output, opens no listening port and reads no vault files. It contacts only the configured [sharing service](README.md). Each tool request obtains fresh data from the service. An offline bridge cannot read, queue or commit notes.
 
 ## Set up one grant per client

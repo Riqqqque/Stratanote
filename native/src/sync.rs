@@ -3,6 +3,7 @@
 mod config;
 mod plan;
 mod remote;
+pub(crate) use remote::manage;
 mod ui;
 
 #[cfg(test)]

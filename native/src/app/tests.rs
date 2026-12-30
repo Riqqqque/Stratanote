@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn charcoal_is_default_without_changing_existing_themes() {
+    assert_eq!(Preferences::default().theme, 1);
+    let missing: Preferences = serde_json::from_str(r#"{"auto":true}"#).unwrap();
+    assert_eq!(missing.theme, 1);
+    assert!(missing.auto);
+    for id in 0..=2 {
+        let prefs: Preferences = serde_json::from_value(serde_json::json!({"theme":id})).unwrap();
+        assert_eq!(prefs.theme, id);
+    }
+}
+
 fn notes() -> App {
     let mut ws = Workspace::default();
     ws.shared = true;

@@ -65,28 +65,66 @@ pub fn documents() -> Result<std::path::PathBuf, String> {
     }
 }
 
+// A stdio session has no desktop window to own the clipboard.
+#[cfg(test)]
+pub(crate) fn copy_invitation(text: &str) -> bool {
+    text.ends_with("/#invite=synthetic")
+}
+
+#[cfg(not(test))]
+pub(crate) fn copy_invitation(text: &str) -> bool {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        if hwnd.is_null() {
+            return false;
+        }
+        let old = WINDOW.with(|w| w.replace(hwnd));
+        let copied = copy_text(text);
+        WINDOW.with(|w| w.set(old));
+        DestroyWindow(hwnd);
+        copied
+    }
+}
 pub fn copy(text: &str) {
+    let _ = copy_text(text);
+}
+fn copy_text(text: &str) -> bool {
     let data = wide(text);
     unsafe {
         let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
         if mem.is_null() {
-            return;
+            return false;
         }
         let p = GlobalLock(mem) as *mut u16;
         if p.is_null() {
             GlobalFree(mem);
-            return;
+            return false;
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         GlobalUnlock(mem);
         if OpenClipboard(WINDOW.with(Cell::get)) == 0 {
             GlobalFree(mem);
-            return;
+            return false;
         }
-        if EmptyClipboard() == 0 || SetClipboardData(13, mem).is_null() {
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(13, mem).is_null();
+        if !ok {
             GlobalFree(mem);
         }
         CloseClipboard();
+        ok
     }
 }
 pub fn clipboard() -> String {

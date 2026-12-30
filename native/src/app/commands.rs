@@ -231,6 +231,7 @@ impl App {
                     let delta = self.ws.index.rename(&path, &new)?;
                     if !delta.is_empty() {
                         self.ws.change(delta)?;
+                        self.graph.rename_pin(&path, Some(&new));
                         if let Some(e) = self.editors.remove(&path) {
                             self.editors.insert(new.clone(), e);
                         }
@@ -251,6 +252,7 @@ impl App {
                     }
                 } else {
                     self.ws.change([(path.clone(), None)].into())?;
+                    self.graph.rename_pin(&path, None);
                     self.dismiss();
                     self.close_tab(&path);
                     self.refresh();
@@ -585,7 +587,7 @@ impl App {
                 }
                 13 | 32 => self.expanded = !self.expanded,
                 38 | 40 => {
-                    let n = (self.prefs.theme + if vk == 38 { 2 } else { 1 }) % 3;
+                    let n = (self.theme().id + if vk == 38 { 2 } else { 1 }) % 3;
                     self.action(["midnight", "charcoal", "paper"][n as usize], "")
                 }
                 _ => (),

@@ -123,7 +123,13 @@ pub fn draw(
     };
     c.border(visual, 5.0, outline, 1.0);
     let active = usize::from(t.id).min(OPTIONS.len() - 1);
-    c.centered(visual.inset(22., 0.), OPTIONS[active].1, 13.333, 400, t.ink);
+    c.left(
+        Rect::new(visual.x + 12., visual.y, visual.w - 36., visual.h),
+        OPTIONS[active].1,
+        13.333,
+        400,
+        t.ink,
+    );
     paint(
         c,
         Icon::ChevronDown,
@@ -316,7 +322,7 @@ pub fn draw(
             } else {
                 t.ink
             };
-            c.centered(visual.inset(22., 0.), label, 13.333, 400, color);
+            c.left(visual.inset(22., 0.), label, 13.333, 400, color);
             hits.push((item, key));
         }
     }

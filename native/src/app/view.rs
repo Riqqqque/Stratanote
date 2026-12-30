@@ -87,19 +87,48 @@ impl App {
         let h = self.h;
         c.fill(rect(0., 0., 44., h), t.side);
         c.fill(rect(43., 0., 1., h), t.line);
+        let offset = if self.can_create() {
+            self.button(
+                c,
+                rect(6., 49., 32., 32.),
+                FilePlus2,
+                "new",
+                if self.ws.shared {
+                    "New server note · Ctrl+N"
+                } else {
+                    "New note · Ctrl+N"
+                },
+                false,
+            );
+            35.
+        } else {
+            0.
+        };
         for (y, i, cmd, hint, on) in [
             (5., PanelLeft, "sidebar", "Toggle sidebar · Ctrl+\\", false),
-            (49., Command, "switch", "Quick switcher · Ctrl+O", false),
-            (84., Search, "search", "Search · Ctrl+Shift+F", false),
             (
-                119.,
+                49. + offset,
+                Command,
+                "switch",
+                "Quick switcher · Ctrl+O",
+                false,
+            ),
+            (
+                84. + offset,
+                Search,
+                "search",
+                "Search · Ctrl+Shift+F",
+                false,
+            ),
+            (
+                119. + offset,
                 Network,
                 "graph",
                 "Graph view · Ctrl+G",
                 self.mode == Mode::Graph,
             ),
             (
-                154.,
+                154. + offset,
                 Columns2,
                 "split",
                 "Split graph · Ctrl+Shift+G",
@@ -284,7 +313,7 @@ impl App {
                 p,
                 "",
             );
-            let x = 76. + 15. * entry.depth as f32;
+            let x = (76. + 15. * entry.depth as f32).min(right - 74.);
             if entry.folder {
                 icon(
                     c,
@@ -306,12 +335,11 @@ impl App {
             } else {
                 title(p)
             };
-            let margin = (x - r.x).max(26.).min(r.w * 0.35);
-            c.centered(
+            c.left(
                 rect(
-                    r.x + margin,
+                    x,
                     if b.h >= 29. { visual.y } else { top + 1. },
-                    r.w - 2. * margin,
+                    (if options { right - 39. } else { right - 15. }) - x,
                     if b.h >= 29. { visual.h } else { 30. },
                 ),
                 label,
@@ -378,8 +406,8 @@ impl App {
         } else {
             self.ws.root.rsplit(['\\', '/']).next().unwrap_or_default()
         };
-        let width = (c.measure(label, 14., 600) + 2.).min(v.w - 31.);
-        let left = v.x + (v.w - width - 24.) * 0.5;
+        let left = v.x + 9.;
+        let width = (v.w - 40.).max(0.);
         icon(
             c,
             if self.ws.shared { Users } else { FolderOpen },
@@ -387,7 +415,7 @@ impl App {
             17.,
             t.strong,
         );
-        c.centered(rect(left + 24., v.y, width, v.h), label, 14., 600, t.strong);
+        c.left(rect(left + 24., v.y, width, v.h), label, 14., 600, t.strong);
         hit(
             &mut self.hits,
             vault,
@@ -481,7 +509,7 @@ impl App {
                     16.,
                     color,
                 );
-                c.centered(
+                c.left(
                     rect(left + 29., 6. + lift, width - 58., 34.),
                     if graph { "Graph view" } else { title(p) },
                     13.,
@@ -867,20 +895,22 @@ impl App {
             parts.push("Read only".into())
         }
         if self.active.is_empty() || self.mode == Mode::Graph {
-            parts.push(format!("{} notes", self.count()))
+            let count = self.count();
+            parts.push(format!("{count} note{}", if count == 1 { "" } else { "s" }))
         } else {
             parts.push(format!("{} words", self.words))
         }
         let s = parts.join("     ");
+        let right_x = r.x + r.w - 14. - c.measure(&s, 12., 400);
         c.clip(r);
-        c.text(
-            r.x + r.w - 14. - c.measure(&s, 12., 400),
-            r.y + 5.,
-            &s,
-            12.,
-            400,
-            t.dim,
-        );
+        if self.mode != Mode::Note && !self.ws.partial {
+            let left = self.layout.graph.x + 14.;
+            let space = right_x - left - 18.;
+            if space > 36. {
+                self.graph.draw_status(c, t, rect(left, r.y, space, r.h));
+            }
+        }
+        c.text(right_x, r.y + 5., &s, 12., 400, t.dim);
         c.pop()
     }
     pub fn draw(&mut self, c: &Canvas) {

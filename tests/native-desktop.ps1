@@ -173,6 +173,35 @@ Invoke-NoteCase 'first-use' {
         Assert-Note 'Ctrl+N without dialog' (Join-Path $defaultDir 'Untitled 3.md') 'Third'
     } -Scene welcome
 }
+Invoke-NoteCase 'rail-and-theme' {
+    $prefs = Join-Path $profileDir 'StratanoteTestConfig/desktop.json'
+    Invoke-TestWindow {
+        Send-NoteClick 22 21
+        Send-NoteClick 22 65
+        Send-NoteText 'From the rail'
+        Assert-Note 'rail creates a note with the sidebar closed' (Join-Path $vault 'Untitled.md') 'From the rail'
+        Send-NoteClick 22 100
+        Send-NoteText 'Target'
+        Send-NoteKey 13
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' found'
+        Assert-Note 'quick switcher below new note' $target 'Disposable target found'
+        Send-NoteKey 71 -Ctrl
+        Send-NoteClick 22 65
+        Send-NoteText 'From the graph'
+        Assert-Note 'rail creates a note from graph view' (Join-Path $vault 'Untitled 2.md') 'From the graph'
+    }
+    if (([IO.File]::ReadAllText($prefs) | ConvertFrom-Json).theme -ne 1) { throw 'Fresh profile should use Charcoal' }
+    Write-Output 'PASS fresh profile defaults to Charcoal'
+    Invoke-TestWindow {
+        Send-NoteKey 188 -Ctrl
+        Send-NoteKey 38
+        Send-NoteKey 27
+    }
+    Invoke-TestWindow {}
+    if (([IO.File]::ReadAllText($prefs) | ConvertFrom-Json).theme -ne 0) { throw 'Midnight selection was lost' }
+    Write-Output 'PASS existing Midnight preference survives restart'
+}
 Invoke-NoteCase 'edit' {
     $text = 'A note with [[Target]]'
     Invoke-TestWindow {
@@ -383,6 +412,41 @@ Invoke-NoteCase 'graph-context' {
         Assert-Note 'graph notes persist on restart' (Join-Path $vault 'Ocean.md') '[[River]] reopened'
     }
 }
+Invoke-NoteCase 'graph-layout-restart' {
+    Invoke-TestWindow {
+        Send-NoteKey 71 -Ctrl
+        Start-Sleep -Milliseconds 180
+        Send-NoteKey 187 # Zoom in before placement so the saved camera matters.
+        foreach ($node in @(@(480,220,'Summit'),@(1080,628,'Harbor'))) {
+            Send-NoteClick $node[0] $node[1] -Right
+            Send-NoteKey 13
+            Send-NoteText $node[2]
+            Send-NoteKey 13
+            Assert-Note "place $($node[2]) in graph" (Join-Path $vault ($node[2]+'.md')) ''
+            Start-Sleep -Milliseconds 100
+        }
+        Send-NoteDrag 480 220 560 300
+        Send-NoteDrag 420 680 484 636 # Pan both points by (+64,-44), then quit immediately.
+    }
+    Invoke-TestWindow {
+        foreach ($node in @(@(624,256,'Summit'),@(1144,584,'Harbor'))) {
+            $path = Join-Path $vault ($node[2]+'.md')
+            $expected = ''
+            # Opposite near-edge clicks catch drift that a single center hit would miss.
+            foreach ($offset in @(@(0,0),@(-8,0),@(8,0),@(0,-8),@(0,8))) {
+                Send-NoteKey 71 -Ctrl
+                Start-Sleep -Milliseconds 100
+                Send-NoteClick ($node[0]+$offset[0]) ($node[1]+$offset[1])
+                Send-NoteKey 35 -Ctrl
+                Send-NoteText 'x'
+                Send-NoteKey 83 -Ctrl
+                $expected += 'x'
+                Wait-NoteState "$($node[2]) at restored position + ($offset)" { [IO.File]::ReadAllText($path) -ceq $expected }
+            }
+            Write-Output "PASS $($node[2]) stays at its zoomed, panned position after restart"
+        }
+    }
+}
 Invoke-NoteCase 'graph-link' {
     Invoke-TestWindow {
         Send-NoteKey 71 -Ctrl
@@ -501,8 +565,34 @@ Invoke-NoteCase 'navigation' {
         Send-NoteKey 27
     }
     $prefs = Join-Path $profileDir 'StratanoteTestConfig/desktop.json'
-    if (([IO.File]::ReadAllText($prefs) | ConvertFrom-Json).theme -ne 1) {throw 'Charcoal was not saved'}
+    if (([IO.File]::ReadAllText($prefs) | ConvertFrom-Json).theme -ne 2) {throw 'Paper was not saved'}
     Write-Output 'PASS theme persistence'
+}
+Invoke-NoteCase 'live-external' {
+    $folder = Join-Path $vault 'Research'
+    [void][IO.Directory]::CreateDirectory($folder)
+    $nested = Join-Path $folder 'Signals.md'
+    Invoke-TestWindow {
+        # No F5, focus switch, or reopening the note. Typing must extend the
+        # external version already displayed in the editor.
+        [IO.File]::WriteAllText($homeNote, 'Agent update')
+        Start-Sleep -Milliseconds 1200
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' plus local edit'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'live update of open note without refocusing' $homeNote 'Agent update plus local edit'
+
+        # Publish a new file inside an existing subfolder, as an atomic writer would.
+        $staged = Join-Path $folder 'Signals.tmp'
+        [IO.File]::WriteAllText($staged, '[[Field notes]]')
+        [IO.File]::Move($staged, $nested)
+        Start-Sleep -Milliseconds 1200
+        Select-TestNote 'Research/Signals'
+        Send-NoteKey 35 -Ctrl
+        Send-NoteText ' found'
+        Send-NoteKey 83 -Ctrl
+        Assert-Note 'live nested note in quick switcher without F5' $nested '[[Field notes]] found'
+    }
 }
 Invoke-NoteCase 'external' {
     Invoke-TestWindow {

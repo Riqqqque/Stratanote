@@ -27,7 +27,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
     theme: u8,
@@ -36,6 +36,18 @@ struct Preferences {
     active: Fields,
     backups: Fields,
     projects: Vec<String>,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default().id,
+            auto: false,
+            reduce_motion: false,
+            active: Fields::new(),
+            backups: Fields::new(),
+            projects: Vec::new(),
+        }
+    }
 }
 impl Preferences {
     fn load() -> Self {
@@ -197,6 +209,9 @@ impl App {
         }
         if test {
             a.focused = scene == "test";
+            if scene.contains("midnight") {
+                a.prefs.theme = 0;
+            }
             if scene.contains("charcoal") {
                 a.prefs.theme = 1
             }
@@ -266,6 +281,7 @@ impl App {
         if !self.flush() {
             return Ok(false);
         }
+        self.graph.save_layout()?;
         if !self.pending.is_empty() || self.workers.values().any(|w| w.busy) {
             return Err("Wait for the current operation to finish.".into());
         }
@@ -308,6 +324,10 @@ impl App {
         self.active.clear();
         self.ws = ws;
         self.graph = Graph::default();
+        if !self.ws.shared && !self.ws.root.is_empty() {
+            self.graph
+                .set_scope(&format!("local:{}", self.ws.root.to_lowercase()));
+        }
         self.graph_revision = None;
         self.mode = Mode::Note;
         self.tree = Tree::default();
@@ -315,6 +335,9 @@ impl App {
         self.tab_x = 0.;
         self.focus = Focus::Editor;
         self.notice.clear();
+        if self.local() && self.ws.live.is_none() {
+            self.notice = "Live refresh unavailable · F5 to rescan".into();
+        }
         self.source = false;
         self.save_due = None;
         self.refresh()
@@ -486,6 +509,7 @@ impl App {
     fn reload(&mut self) -> Result<()> {
         if self.local() {
             self.ws.reload()?;
+            self.graph.reload_layout();
             self.refresh()
         }
         Ok(())
@@ -612,6 +636,13 @@ impl App {
         } else if !self.hidden && self.dragging_photo() {
             Some(25)
         } else if self.save_due.is_some()
+            || (!self.ws.partial
+                && self
+                    .ws
+                    .live
+                    .as_ref()
+                    .is_some_and(crate::watch::Live::pending))
+            || self.graph.save_pending()
             || self.updater.running()
             || self.workers.values().any(|w| w.busy)
             || !self.pending.is_empty()
@@ -639,6 +670,12 @@ impl App {
                 .editors
                 .get_mut(&self.active)
                 .is_some_and(Editor::auto_scroll_photo);
+        }
+        if self.graph.save_ready() {
+            if let Err(e) = self.graph.save_layout() {
+                self.error(e);
+                redraw = true;
+            }
         }
         if self.save_due.is_some_and(|t| Instant::now() >= t) {
             self.flush();
@@ -669,6 +706,25 @@ impl App {
                 _ => (),
             }
         }
+        if !self.ws.partial {
+            if let Some(batch) = self.ws.live.as_ref().and_then(crate::watch::Live::ready) {
+                match self.ws.external_changes(&batch) {
+                    Ok(true) => {
+                        self.graph.reload_layout();
+                        self.refresh();
+                        self.notify_sync();
+                        redraw = true;
+                    }
+                    Ok(false) => (),
+                    Err(_) => {
+                        if !self.ws.live.as_ref().is_some_and(|w| w.retry(batch)) {
+                            self.notice = "Could not refresh folder · F5 to retry".into();
+                            redraw = true;
+                        }
+                    }
+                }
+            }
+        }
         redraw | self.poll()
     }
     pub fn save_on_exit(&mut self) -> bool {
@@ -679,7 +735,7 @@ impl App {
             self.error("Please wait for the current operation to finish before closing.".into());
             return false;
         }
-        if let Err(e) = self.prefs.save() {
+        if let Err(e) = self.graph.save_layout().and_then(|_| self.prefs.save()) {
             self.error(e);
             return false;
         }

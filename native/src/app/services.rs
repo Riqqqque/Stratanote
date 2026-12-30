@@ -241,19 +241,15 @@ impl App {
                 self.graph.place(&path, x, y);
             }
             Event::FocusShared(path, None) if self.ws.shared => self.open(&path),
-            Event::Shared(name, editable, owner, mut notes) => {
-                for (p, text) in &self.pending {
-                    if let Some(existing) = notes.get_mut(p) {
-                        existing.clone_from(text)
-                    }
-                }
-                if !self.ws.shared || self.ws.root != name {
+            Event::Shared(name, editable, owner, mut notes, scope) => {
+                if !self.ws.shared || self.ws.root != name || !self.graph.matches_scope(&scope) {
                     if !self.flush() {
                         return Ok(());
                     }
                     if !self.pending.is_empty() {
                         return Err("Wait for the pending shared changes.".into());
                     }
+                    self.graph.save_layout()?;
                     let mut ws = Workspace::default();
                     ws.shared = true;
                     ws.owner = owner;
@@ -263,8 +259,15 @@ impl App {
                         ws.index.set_owned(&p, text)
                     }
                     ws.rebuild();
-                    self.reset(ws)
+                    self.reset(ws);
+                    self.graph.set_scope(&scope);
                 } else {
+                    // Pending drafts belong only to the current shared workspace.
+                    for (p, text) in &self.pending {
+                        if let Some(existing) = notes.get_mut(p) {
+                            existing.clone_from(text)
+                        }
+                    }
                     self.ws.owner = owner;
                     self.ws.readonly = !editable;
                     for p in &self.ws.paths {
@@ -285,6 +288,7 @@ impl App {
                 }
             }
             Event::Local if self.ws.shared => {
+                self.graph.save_layout()?;
                 self.pending.clear();
                 self.reset(Workspace::default());
                 self.select(if self.scene.is_empty() {

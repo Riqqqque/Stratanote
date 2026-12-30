@@ -154,7 +154,7 @@ impl Theme {
                 hover: 0xe6e7e5,
                 selected: 0xe4def7,
             },
-            _ => Self {
+            0 => Self {
                 id: 0,
                 bg: 0x000000,
                 side: 0x000000,
@@ -170,13 +170,14 @@ impl Theme {
                 hover: 0x141414,
                 selected: 0x1c1c1d,
             },
+            _ => Self::new(1),
         }
     }
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::new(0)
+        Self::new(1)
     }
 }
 
@@ -746,6 +747,12 @@ impl Canvas {
     }
 
     pub fn centered(&self, r: Rect, text: &str, size: f32, weight: u16, c: Color) {
+        self.aligned(r, text, size, weight, c, true)
+    }
+    pub fn left(&self, r: Rect, text: &str, size: f32, weight: u16, c: Color) {
+        self.aligned(r, text, size, weight, c, false)
+    }
+    fn aligned(&self, r: Rect, text: &str, size: f32, weight: u16, c: Color, center: bool) {
         let Some(layout) = self
             .fonts
             .borrow_mut()
@@ -753,7 +760,11 @@ impl Canvas {
         else {
             return;
         };
-        let x = r.x + (r.w - layout.width).max(0.) * 0.5;
+        let x = if center {
+            r.x + (r.w - layout.width).max(0.) * 0.5
+        } else {
+            r.x
+        };
         let y = r.y + (r.h - layout.height) * 0.5;
         let clip = layout.width > r.w || layout.height > r.h;
         if clip {
@@ -983,7 +994,8 @@ mod tests {
 
     #[test]
     fn palette_and_half_open_rects() {
-        assert_eq!(Theme::default().accent, 0x60a5fa);
+        assert_eq!(Theme::default(), Theme::new(1));
+        assert_eq!(Theme::new(0).accent, 0x60a5fa);
         assert_eq!(Theme::new(255), Theme::default());
         assert_eq!(Theme::new(1).side, 0x191919);
         assert_eq!(Theme::new(2).bg, 0xfffefa);

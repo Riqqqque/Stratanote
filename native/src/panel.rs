@@ -45,7 +45,7 @@ pub enum Event {
     Working(bool),
     Error(String),
     FocusShared(String, Option<(f32, f32)>),
-    Shared(String, bool, bool, Fields), // enter/refresh, workspace name, can_edit, map of path->text (drafts included)
+    Shared(String, bool, bool, Fields, String), // enter/refresh, workspace name, can_edit, map of path->text (drafts included)
     Acknowledged(String, String),
     Local,          // leave shared workspace
     BrowseProjects, // explicit pause completed
