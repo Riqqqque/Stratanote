@@ -193,15 +193,6 @@ pub fn draw(
     for offset in [122.0, 209.0] {
         c.fill(Rect::new(left, y + offset, inner, 1.0), t.line);
     }
-    let connection = if local {
-        ("sync", "Vault sync", Icon::RefreshCw)
-    } else {
-        ("sharing", "Shared notes", Icon::Users)
-    };
-    let actions = [
-        connection,
-        ("backup", "Backups and export", Icon::FolderOpen),
-    ];
     let action = |row: Rect, icon: Icon, label: &str, enabled: bool| {
         let hot = enabled && hover(row);
         let visual = c.button(row, hot);
@@ -224,11 +215,23 @@ pub fn draw(
             color,
         );
     };
-    for (i, (key, label, icon)) in actions.into_iter().enumerate() {
-        let row = Rect::new(left, y + 131. + 37. * i as f32, inner, 32.);
-        action(row, icon, label, true);
-        hits.push((row, key));
+    let sharing = Rect::new(left, y + 131., inner, 32.);
+    action(sharing, Icon::Users, "Sharing & MCP agents", true);
+    hits.push((sharing, "sharing"));
+    let half = (inner - 8.) * 0.5;
+    if local {
+        let sync = Rect::new(left, y + 168., half, 32.);
+        action(sync, Icon::RefreshCw, "Vault sync", true);
+        hits.push((sync, "sync"));
     }
+    let backup = Rect::new(
+        if local { right - half } else { left },
+        y + 168.,
+        if local { half } else { inner },
+        32.,
+    );
+    action(backup, Icon::FolderOpen, "Backups and export", true);
+    hits.push((backup, "backup"));
 
     c.text(
         left,

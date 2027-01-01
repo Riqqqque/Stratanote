@@ -12,7 +12,7 @@ fn preview(root: &str, view: &Preview) -> Vec<Item> {
     let plan = &view.plan;
     let mut items = vec![
         Label(format!("{} ↔ {}", root, view.server.endpoint)),
-        Text("All current and future Markdown notes in this folder will sync. The server stores plaintext and revision history. Existing friend and agent grants still apply to those paths. New notes stay private until shared.".into()),
+        Text("All current and future Markdown notes in this folder will sync. The server stores plaintext and revision history. Editors and agents with all-note access can see each upload, including new notes.".into()),
         Label(format!("{} local notes · {} uploads · {} downloads · {} to review",
             view.input.len(), plan.push.len(), plan.pull.len(), plan.review.len())),
     ];
@@ -45,7 +45,7 @@ fn compare(item: &Review) -> Vec<Item> {
             Some(text) => Code(text.clone()),
             None => Text("Deleted on the server".into()),
         },
-        Text("Changing a server note creates a revision. Removing it revokes grants and cancels affected invitations.".into()),
+        Text("Changing a server note creates a revision. Removing it clears note-specific grants and cancels affected invitations.".into()),
     ];
     items.push(if item.local.is_none() {
         Danger("local".into(), "Remove server note".into())

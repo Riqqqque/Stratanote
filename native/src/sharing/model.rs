@@ -32,6 +32,10 @@ pub(super) struct Snapshot {
     pub kind: String,
     #[serde(default)]
     pub allow_agent_edits: bool,
+    #[serde(default)]
+    pub editors_all: bool,
+    #[serde(default)]
+    pub agents_all: bool,
     pub notes: Vec<Note>,
     pub cursor: Option<String>,
 }

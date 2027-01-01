@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 
 pub(super) enum Screen {
     Home,
+    Policy(u64),
+    Members(Vec<Member>, Vec<Choice>),
+    Limit(String, Vec<Choice>),
     Publish(LocalShare),
     Reconnect(LocalShare, Note),
     Other,
@@ -51,6 +54,8 @@ pub(super) struct LocalShare {
 
 #[derive(Deserialize)]
 struct Preview {
+    #[serde(default, rename = "followsAll")]
+    follows_all: bool,
     inviter: String,
     paths: Vec<String>,
     expires: u64,
@@ -58,13 +63,38 @@ struct Preview {
 }
 
 #[derive(Deserialize)]
-struct Member {
+#[serde(rename_all = "camelCase")]
+struct Policy {
+    revision: u64,
+    editors_all: bool,
+    agents_all: bool,
+    agent_edits: bool,
+    agent_capable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Member {
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    follows_all: bool,
+    #[serde(default)]
+    selected_only: bool,
+    #[serde(default)]
+    can_restrict: bool,
     id: String,
     name: String,
     kind: String,
     role: String,
     paths: Vec<String>,
     expires: Option<u64>,
+}
+
+#[derive(Clone, Deserialize)]
+pub(super) struct Choice {
+    path: String,
+    rev: u64,
 }
 
 fn required(fields: &Fields, key: &str, label: &str) -> Result<String> {
@@ -132,6 +162,13 @@ impl Worker {
             snapshot.name,
             access(&snapshot.role)
         ))];
+        if !s.cache.first_sync {
+            items.push(Primary("agent".into(), "Connect MCP agent".into()));
+            if snapshot.kind == "owner" {
+                items.push(Button("policy".into(), "Sharing permissions".into()));
+            }
+            items.push(Button("members".into(), "Manage access".into()));
+        }
         if self.active {
             items.push(Label(self.status.clone()));
             for (path, draft) in &s.drafts {
@@ -154,8 +191,6 @@ impl Worker {
                 }
             }
             items.extend([
-                Button("agent".into(), "Connect MCP agent".into()),
-                Button("members".into(), "Manage access".into()),
                 Button("history".into(), "Revision history".into()),
                 Button("sync".into(), "Sync now".into()),
                 Button(
@@ -229,6 +264,7 @@ impl Worker {
                     vec![
                         Text(endpoint.clone()),
                         Label(format!("{} · {} notes", access(&p.role), p.paths.len())),
+                        Text(if p.follows_all {"Includes current and future server notes.".into()} else {"Only the notes listed here are included.".into()}),
                         Code(p.paths.join("\n")),
                         Text(format!("Expires {}", timestamp(p.expires))),
                         Input("name".into(), "Your display name".into(), String::new(), false),
@@ -275,6 +311,8 @@ impl Worker {
                     kind: "friend".into(),
                     notes: Vec::new(),
                     allow_agent_edits: false,
+                    editors_all: false,
+                    agents_all: false,
                     cursor: None,
                 };
                 w.connect(Session::new(endpoint, token, snapshot, true)?)
@@ -499,7 +537,7 @@ impl Worker {
             vec![Input(
                 "name".into(),
                 "Agent name".into(),
-                value("name", ""),
+                value("name", "Stratacode"),
                 false,
             )]
         } else {
@@ -513,6 +551,30 @@ impl Worker {
                 ),
             ]
         };
+        if snapshot.can_edit()
+            && (if agent {
+                snapshot.agents_all && snapshot.allow_agent_edits
+            } else {
+                snapshot.editors_all
+            })
+        {
+            items.push(Text(if agent {
+                "Authorize editing across all your current and future shared notes.".into()
+            } else {
+                "Give this editor access to all current and future server notes.".into()
+            }));
+            items.push(Primary(
+                "grant_all".into(),
+                if agent {
+                    "Connect editing agent to all notes".into()
+                } else {
+                    "Invite editor to all notes".into()
+                },
+            ));
+            items.push(Label("Or choose specific notes".into()));
+        } else if agent && !snapshot.allow_agent_edits {
+            items.push(Text("Read only. Editing requires an editor account and agent writes enabled by the owner.".into()));
+        }
         if snapshot.can_edit() && (!agent || snapshot.allow_agent_edits) {
             items.push(Check(
                 "edit".into(),
@@ -521,7 +583,8 @@ impl Worker {
             ));
         }
         items.push(Text(
-            "Read only by default. Includes the selected notes and future revisions.".into(),
+            "Selected notes include future revisions. Access is read only unless you allow edits."
+                .into(),
         ));
         if single.is_none() {
             items.push(Button(
@@ -554,7 +617,7 @@ impl Worker {
         Ok(())
     }
 
-    fn grant(&mut self, values: &Fields) -> Result<()> {
+    fn grant(&mut self, values: &Fields, follow: bool) -> Result<()> {
         let Screen::Grant { agent, scope } = &self.screen else {
             return Err("Choose notes first.".into());
         };
@@ -574,46 +637,37 @@ impl Worker {
             paths.push(path);
             revisions.insert(path.clone(), json!(rev));
         }
-        if paths.is_empty() {
+        if paths.is_empty() && !follow {
             return Err("Select at least one note.".into());
         }
-        let edit = checked(values, "edit");
+        if follow
+            && !(if *agent {
+                s.snapshot().agents_all
+            } else {
+                s.snapshot().editors_all
+            })
+        {
+            return Err("Reopen sharing to review access.".into());
+        }
+        let edit = follow || checked(values, "edit");
         if edit && (!s.snapshot().can_edit() || (*agent && !s.snapshot().allow_agent_edits)) {
             return Err("Edit access is unavailable.".into());
         }
-        let mut body =
-            json!({"paths":paths,"revisions":revisions,"role":if edit {"edit"} else {"read"}});
+        let mut body = json!({"paths":paths,"revisions":revisions,"followAll":follow,"role":if edit {"edit"} else {"read"}});
         if *agent {
             body["name"] = required(values, "name", "an agent name")?.into();
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let bridge = exe
-                .parent()
-                .ok_or("Cannot find application folder.")?
-                .join("sharing")
-                .join("mcp.mjs");
-            if !bridge.is_file() {
-                return Err("The sharing/mcp.mjs bridge is missing beside Stratanote.".into());
-            }
             let endpoint = s.endpoint.clone();
             self.call(Lane::Action, "grant", body, move |w, value| {
                 let token = key(value["token"].as_str().unwrap_or_default())?;
-                let config = json!({"mcpServers":{"stratanote":{
-                    "command":"node","args":[bridge],"env":{
-                        "STRATANOTE_ENDPOINT":endpoint,"STRATANOTE_AGENT_TOKEN":token
+                let id: String = parse(value["id"].clone())?;
+                match super::agent::save(&endpoint, &id, &token) {
+                    Ok(config) => w.agent_config(config),
+                    Err(_) => {
+                        return w.call(Lane::Action, "revoke", json!({"id":id}), |_, _| {
+                            Err("Could not save setup. The unused grant was revoked.".into())
+                        })
                     }
-                }}});
-                w.page(
-                    Screen::Other,
-                    Page::new(
-                        "Private MCP configuration",
-                        vec![
-                            Text("Requires Node 24. Copy this entry into your MCP client.".into()),
-                            Text("Keep the token private. Revoke it under Manage access when finished.".into()),
-                            Code(serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?),
-                            back(),
-                        ],
-                    ),
-                );
+                }
                 Ok(())
             })
         } else {
@@ -645,14 +699,110 @@ impl Worker {
         }
     }
 
+    fn policy(&mut self, body: Value) -> Result<()> {
+        if self.current()?.snapshot().kind != "owner" {
+            return Err("Only the server owner can change sharing settings.".into());
+        }
+        let saved = body.get("revision").is_some();
+        self.call(Lane::Action, "policy", body, move |w, value| {
+            let p: Policy = parse(value)?;
+            let mut items = vec![];
+            if saved {
+                items.push(Label("Saved · connected clients update automatically".into()));
+            }
+            items.push(Text("Applies to this server. Private folders stay on your device. Read-only invitations never gain edit rights.".into()));
+            items.push(Check("editors".into(), "Editors can follow all server notes".into(), p.editors_all));
+            items.push(Text("Includes existing editors and future notes. Selected-only invitations stay limited.".into()));
+            if p.agent_capable {
+                items.push(Check("writes".into(), "Allow agents with edit grants to write".into(), p.agent_edits));
+            } else {
+                items.push(Text("Agent writes are disabled by the server operator.".into()));
+            }
+            items.push(Check("agents".into(), "Agents can follow their editor’s notes".into(), p.agents_all));
+            items.push(Text("Only agents authorized for all notes follow new ones. Turning a setting back on restores eligible grants.".into()));
+            items.push(Primary("save_policy".into(), "Save sharing settings".into()));
+            items.push(Button("members".into(), "Manage individual access".into()));
+            items.push(back());
+            w.page(Screen::Policy(p.revision),Page::new("Sharing permissions",items));
+            Ok(())
+        })
+    }
+
+    fn agent_config(&mut self, config: String) {
+        self.page(Screen::Other, Page::new("Connect to Stratacode", vec![
+            Text("Copy the setup below into Stratacode on this PC. The agent key stays protected by your Windows account.".into()),
+            Code(format!("Add this local MCP server.\nKeep my other servers. Run list_notes.\n{config}")),
+            Text("No token or Node.js setup needed. Find this setup again in Manage access.".into()),
+            Button("members".into(), "Manage access".into()), back()]));
+    }
+
+    fn prepare_agent(&mut self) -> Result<()> {
+        if self.active {
+            return self.grant_page(true, None);
+        }
+        // A paused owner can authorize a client without leaving the local editor.
+        self.call(Lane::Action, "snapshot", json!({}), |w, value| {
+            let next: Snapshot = parse(value)?;
+            next.validate()?;
+            let s = w.session.as_mut().ok_or("Open shared notes first.")?;
+            if !s.snapshot().same_identity(&next) {
+                return Err("Server identity changed.".into());
+            }
+            s.reconcile(next);
+            w.commit()?;
+            w.grant_page(true, None)
+        })
+    }
+
+    fn limit(&mut self, id: &str) -> Result<()> {
+        let Screen::Members(members, choices) = &self.screen else {
+            return Err("Reopen Manage access.".into());
+        };
+        let member = members
+            .iter()
+            .find(|m| m.id == id && m.can_restrict)
+            .ok_or("Reopen Manage access.")?;
+        let parent = members
+            .iter()
+            .find(|m| Some(&m.id) == member.parent_id.as_ref());
+        let choices: Vec<_> = choices
+            .iter()
+            .filter(|n| parent.is_none_or(|p| p.paths.contains(&n.path)))
+            .cloned()
+            .collect();
+        let mut items = vec![Text(format!(
+            "Only checked notes will be available to {}. New notes will be excluded.",
+            member.name
+        ))];
+        for (i, n) in choices.iter().enumerate() {
+            items.push(Check(
+                format!("n{i}"),
+                n.path.clone(),
+                member.paths.contains(&n.path),
+            ));
+        }
+        items.push(Primary("save_limit".into(), "Save selected notes".into()));
+        items.push(Button("members".into(), "Cancel".into()));
+        self.page(
+            Screen::Limit(id.to_owned(), choices),
+            Page::new("Choose access", items),
+        );
+        Ok(())
+    }
+
     fn members(&mut self) -> Result<()> {
         self.call(Lane::Action, "members", json!({}), |w, mut value| {
             let members: Vec<Member> = parse(value["members"].take())?;
+            let choices: Vec<Choice> = if value["choices"].is_array() {
+                parse(value["choices"].take())?
+            } else {
+                vec![]
+            };
             let mut items = vec![back()];
             if members.is_empty() {
                 items.push(Text("No active grants or invitations.".into()));
             }
-            for m in members {
+            for m in &members {
                 let short: String = m.id.chars().take(6).collect();
                 items.push(Label(format!(
                     "{} · {} {} · {}",
@@ -664,13 +814,38 @@ impl Worker {
                 if let Some(expires) = m.expires {
                     items.push(Text(format!("Expires {}", timestamp(expires))));
                 }
-                items.push(Code(m.paths.join("\n")));
+                if m.follows_all {
+                    items.push(Text("Follows current and future notes".into()));
+                }
+                if m.kind == "agent" && super::agent::saved(&m.id) {
+                    items.push(Button(format!("setup:{}", m.id), "Show MCP setup".into()));
+                }
+                if m.can_restrict && w.current()?.snapshot().kind == "owner" {
+                    items.push(Button(
+                        format!("restrict:{}", m.id),
+                        "Choose specific notes".into(),
+                    ));
+                    if m.selected_only {
+                        items.push(Button(
+                            format!("follow:{}", m.id),
+                            "Restore access to all eligible notes".into(),
+                        ));
+                    }
+                }
+                if m.paths.is_empty() {
+                    items.push(Text("No notes available".into()));
+                } else {
+                    items.push(Code(m.paths.join("\n")));
+                }
                 items.push(Danger(
                     format!("revoke:{}:{} · {} {}", m.id, m.name, m.kind, short),
                     format!("Revoke access for {}", m.name),
                 ));
             }
-            w.page(Screen::Other, Page::new("Manage access", items));
+            w.page(
+                Screen::Members(members, choices),
+                Page::new("Manage access", items),
+            );
             Ok(())
         })
     }
@@ -717,7 +892,7 @@ impl Worker {
         let mut items = vec![Label(details(&version)), Code(version.text.clone())];
         if deleted {
             items.push(Text(
-                "Restoring creates a private revision. Old permissions and invitations stay removed.".into(),
+                "Restoring creates a new revision visible to anyone with all-note access. Note-specific grants stay removed.".into(),
             ));
             items.push(Primary("restore".into(), "Restore note".into()));
             items.push(Button("trash".into(), "Back".into()));
@@ -902,7 +1077,7 @@ impl Worker {
                 let root=required(&values,"root","the project")?;
                 let packed=values.get("packed").cloned().unwrap_or_else(||text.clone());
                 let items=vec![
-                    Text(format!("Keep this note in sync with {}. Friends see future edits. Photos are embedded in this note. Other project files stay private.",s.endpoint)),
+                    Text(format!("Keep this note in sync with {}. Anyone with all-note access can see this note, its photos and future edits. Other project files stay private.",s.endpoint)),
                     Input("path".into(),"Shared note name".into(),name.into(),false),
                     Primary("publish".into(),"Share and keep in sync".into()),back()
                 ];
@@ -975,8 +1150,37 @@ impl Worker {
                 ),
             ),
             "leave" if matches!(self.screen, Screen::Disconnect) => self.leave(false)?,
-            "grant" if matches!(self.screen, Screen::Grant {agent:false,..}) => self.grant(&values)?,
-            _ if !self.active => return Err(invalid.into()),
+            "policy" => self.policy(json!({}))?,
+            "save_policy" => {
+                let Screen::Policy(revision) = self.screen else { return Err(invalid.into()) };
+                self.policy(json!({
+                    "revision": revision,
+                    "editorsAll": checked(&values, "editors"),
+                    "agentsAll": checked(&values, "agents"),
+                    "agentEdits": checked(&values, "writes")
+                }))?;
+            }
+            "restrict" => self.limit(arg)?,
+            "save_limit" => {
+                let Screen::Limit(id, choices) = &self.screen else { return Err(invalid.into()) };
+                let mut revisions = serde_json::Map::new();
+                for (i, note) in choices.iter().enumerate() {
+                    if checked(&values, &format!("n{i}")) {
+                        revisions.insert(note.path.clone(), note.rev.into());
+                    }
+                }
+                let paths: Vec<_> = revisions.keys().collect();
+                let body = json!({"id":id, "selectedOnly":true, "paths":paths, "revisions":revisions});
+                self.call(Lane::Action, "access", body, |w, _| w.members())?;
+            }
+            "follow" if self.current()?.snapshot().kind == "owner" => {
+                let body = json!({"id":arg, "selectedOnly":false});
+                self.call(Lane::Action, "access", body, |w, _| w.members())?;
+            }
+            "setup" => self.agent_config(super::agent::config(arg)?),
+            "agent" => self.prepare_agent()?,
+            "grant" | "grant_all" => self.grant(&values, action == "grant_all")?,
+            _ if !self.active && !matches!(action,"members"|"all"|"revoke"|"confirm") => return Err(invalid.into()),
             "pause" => {
                 self.session.as_mut().ok_or(invalid)?.cache.paused = true;
                 self.commit()?;
@@ -989,14 +1193,13 @@ impl Worker {
             "review" => self.review(arg.into())?,
             "discard" => self.resolve(None)?,
             "merge" => self.resolve(Some(values.get("merge").ok_or("Missing merged text.")?.clone()))?,
-            "invite" | "agent" => self.grant_page(action == "agent", None)?,
+            "invite" => self.grant_page(false, None)?,
             "all" => {
                 let Screen::Grant { agent, .. } = &self.screen else {
                     return Err(invalid.into());
                 };
                 self.grant_page(*agent, Some(&values))?;
             }
-            "grant" => self.grant(&values)?,
             "members" => self.members()?,
             "revoke" => {
                 let (id, identity) = arg.split_once(':').ok_or(invalid)?;

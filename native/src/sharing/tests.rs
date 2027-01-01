@@ -11,6 +11,8 @@ fn snapshot(text: &str, rev: u64) -> Snapshot {
         role: "edit".into(),
         kind: "friend".into(),
         allow_agent_edits: false,
+        editors_all: false,
+        agents_all: false,
         notes: vec![Note {
             path: "Shared.md".into(),
             text: text.into(),

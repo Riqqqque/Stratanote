@@ -1,5 +1,6 @@
 //! An optional shared workspace. Only the scoped server snapshot reaches the
 //! editor. Neither the HTTP workers nor the outbox have a local vault handle.
+pub(crate) mod agent;
 mod model;
 #[cfg(test)]
 mod tests;

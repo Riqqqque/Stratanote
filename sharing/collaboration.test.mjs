@@ -54,11 +54,12 @@ async function fixture(t, allowAgentEdits = true) {
     }
     await cleanup(dir);
   });
-  async function listen(port = 0) {
+  async function listen(port = 0, allEditors = false) {
     const { server, ownerToken } = await createService({
       dir,
       notes,
       owner: "Host",
+      allEditors,
       allowAgentEdits,
       now: () => clock,
     });
@@ -76,6 +77,8 @@ async function fixture(t, allowAgentEdits = true) {
       redirect: "error",
       signal: AbortSignal.timeout(5000),
       headers: {
+        // A restarted fixture can reuse the same port before pooled sockets close.
+        Connection: "close",
         "Content-Type": "application/json",
         ...(token ? { Authorization: "Bearer " + token } : {}),
       },
@@ -186,10 +189,10 @@ async function fixture(t, allowAgentEdits = true) {
     advance: (ms) => {
       clock += ms;
     },
-    async restart(policy = allowAgentEdits) {
+    async restart(policy = allowAgentEdits, allEditors = false) {
       await new Promise((resolve) => services.at(-1).close(resolve));
       allowAgentEdits = policy;
-      await listen(port);
+      await listen(port, allEditors);
     },
   };
 }
@@ -510,3 +513,165 @@ test(
     });
   },
 );
+
+test(
+  "owner policy expands only authorized editors and agents and limits visible history",
+  { timeout: 15000 },
+  async (t) => {
+    const { owner, rpc, joinFriend, connect, restart } = await fixture(t);
+    const editor = await joinFriend("Editor");
+    const reader = await joinFriend("Reader", "read");
+    const before = await rpc(editor, "snapshot");
+    assert.ok(!before.notes.some((n) => n.path === hidden));
+    await rpc(owner, "write", { path: hidden, rev: 1, text: "Visible now" });
+    const initial = await rpc(owner, "policy");
+    assert.equal(initial.editorsAll, false);
+    assert.equal(initial.agentsAll, false);
+    assert.equal(initial.agentCapable, true);
+    assert.equal(initial.agentEdits, true);
+    const settings = {
+      revision: initial.revision,
+      editorsAll: true,
+      agentsAll: true,
+      agentEdits: true,
+    };
+    await rpc(editor, "policy", settings, 403);
+    await rpc(owner, "policy", settings);
+    await rpc(owner, "policy", settings, 409);
+    await restart();
+    assert.equal((await rpc(owner, "policy")).editorsAll, true);
+    assert.notEqual((await rpc(editor, "snapshot")).cursor, before.cursor);
+    await rpc(reader, "history", { path: hidden }, 403);
+
+    const grant = { name: "Writer", role: "edit", paths: [shared] };
+    const limited = await rpc(editor, "grant", grant);
+    const agent = await rpc(editor, "grant", { ...grant, followAll: true });
+    await rpc(agent.token, "policy", {}, 403);
+    await rpc(editor, "access", { id: agent.id, selectedOnly: false }, 403);
+    for (const token of [editor, agent.token]) {
+      const { versions } = await rpc(token, "history", { path: hidden });
+      assert.deepEqual(
+        versions.map((v) => v.rev),
+        [2],
+      );
+    }
+    const path = "Tomorrow.md";
+    await rpc(owner, "add", { path, text: "New" });
+    for (const token of [reader, limited.token]) {
+      await rpc(token, "history", { path }, 403);
+    }
+    const client = await connect(agent.token);
+    const edit = await client.call("write_note", {
+      path,
+      rev: 1,
+      text: "Done",
+    });
+    assert.equal(edit.note.rev, 2);
+    assert.ok(
+      (await rpc(editor, "snapshot")).notes.some(
+        (n) => n.path === path && n.text === "Done",
+      ),
+    );
+
+    const restrict = (id, selectedOnly) =>
+      rpc(owner, "access", { id, selectedOnly });
+    await restrict(agent.id, true);
+    await rpc(agent.token, "history", { path }, 403);
+    await rpc(editor, "history", { path });
+    await restrict(agent.id, false);
+    await rpc(agent.token, "history", { path });
+    await restrict(before.id, true);
+    for (const token of [editor, agent.token]) {
+      await rpc(token, "history", { path }, 403);
+    }
+    await restrict(before.id, false);
+    await rpc(agent.token, "history", { path });
+
+    await rpc(owner, "policy", {
+      ...settings,
+      revision: (await rpc(owner, "policy")).revision,
+      agentsAll: false,
+      agentEdits: false,
+    });
+    await rpc(agent.token, "history", { path }, 403);
+    await rpc(agent.token, "history", { path: shared });
+    assert.ok(!(await client.list()).includes("write_note"));
+    await rpc(agent.token, "write", { path: shared, rev: 1, text: "No" }, 403);
+    await rpc(editor, "write", { path, rev: 2, text: "Human" });
+    await rpc(owner, "revoke", { id: before.id });
+    await rpc(agent.token, "snapshot", {}, 401);
+    await client.close();
+  },
+);
+
+test("new invitations require explicit consent to follow all server notes", async (t) => {
+  const { owner, rpc, joinFriend } = await fixture(t);
+  const { revision } = await rpc(owner, "policy");
+  await rpc(owner, "policy", {
+    revision,
+    editorsAll: true,
+    agentsAll: true,
+    agentEdits: true,
+  });
+  const scoped = await joinFriend("Selected");
+  const { link } = await rpc(owner, "invite", {
+    role: "edit",
+    paths: [shared],
+    followAll: true,
+  });
+  const code = new URLSearchParams(new URL(link).hash.slice(1)).get("invite");
+  const { token } = await rpc(null, "join", { name: "All", code });
+  await rpc(owner, "add", { path: "Later.md", text: "After joining" });
+  for (const path of [hidden, "Later.md"]) {
+    await rpc(scoped, "history", { path }, 403);
+    await rpc(token, "history", { path });
+  }
+});
+
+test("first startup follows existing editors, and later owner limits survive restarts", async (t) => {
+  const { owner, rpc, joinFriend, restart } = await fixture(t);
+  const friend = await joinFriend("Editor");
+  const { id } = await rpc(friend, "snapshot");
+  await restart(true, true);
+  await rpc(friend, "history", { path: hidden });
+  const { token, id: agent } = await rpc(friend, "grant", {
+    name: "Assistant",
+    role: "edit",
+    paths: [],
+    followAll: true,
+  });
+  const limit = {
+    id,
+    selectedOnly: true,
+    paths: [hidden],
+    revisions: { [hidden]: 1 },
+  };
+  await rpc(owner, "write", { path: hidden, rev: 1, text: "Review again" });
+  await rpc(owner, "access", limit, 409);
+  limit.revisions[hidden] = 2;
+  await rpc(owner, "access", limit);
+  await rpc(
+    owner,
+    "access",
+    { ...limit, id: agent, paths: [shared], revisions: { [shared]: 1 } },
+    403,
+  );
+  await rpc(owner, "add", { path: "New.md", text: "New" });
+  await restart(true, true);
+  for (const who of [friend, token]) {
+    assert.deepEqual((await rpc(who, "snapshot")).paths, [hidden]);
+    await rpc(who, "write", { path: shared, rev: 1, text: "Denied" }, 403);
+  }
+  await rpc(owner, "access", { id, selectedOnly: false });
+  await rpc(token, "history", { path: "New.md" });
+  const policy = await rpc(owner, "policy");
+  await rpc(owner, "policy", {
+    ...policy,
+    editorsAll: false,
+    agentEdits: false,
+  });
+  await restart(true, true);
+  assert.equal((await rpc(owner, "policy")).editorsAll, false);
+  await rpc(token, "history", { path: "New.md" }, 403);
+  await rpc(token, "write", { path: hidden, rev: 2, text: "Denied" }, 403);
+});

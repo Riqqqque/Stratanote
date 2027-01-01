@@ -6,7 +6,7 @@ use crate::{
     protection,
     storage::{self, Change, Vault},
 };
-pub(crate) use protocol::run;
+pub(crate) use protocol::{run, run_shared};
 use protocol::{Access, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

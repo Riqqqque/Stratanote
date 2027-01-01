@@ -26,14 +26,25 @@ The standalone server can also terminate TLS. Set both `STRATANOTE_TLS_CERT` and
 
 1. Connect as owner. Choose **New note** to start writing on the server, or **Share** on a local note to keep it synchronized in its original project. For an owner-synced folder, connect Shared notes to the same account and return to the local folder. **Share** checks that the saved revision matches the current server note before offering access. Select the exact note paths to share, the person's role and an expiration. Send the generated link privately. Anyone holding it can claim it until first use, revocation or expiry. Expiration ranges from one second to seven days.
 2. Your friend selects **Join shared notes**, pastes the complete link or selects **Scan QR image** for an invitation screenshot, then verifies the endpoint, inviter, note list and access before joining. The server origin travels in the link. A name is a display label supplied by the participant. Verify identities through a trusted channel.
-3. New notes stay outside an existing grant. Only the selected notes and their history from invitation creation onward are visible. **The entire text of every selected note is shared**, including references, filenames or sensitive details typed into that text. Review the contents first.
+3. Selected-note invitations exclude future notes. **Invite editor to all notes** includes current and future server notes. Newly granted notes start at the revision visible when access begins. **The entire text of every selected note is shared**, including references, filenames or sensitive details typed into that text. Review the contents first.
 4. The owner can cancel pending invitations or revoke a person and all their agent identities. Revocation blocks future requests. Previously downloaded copies, manually saved text and disconnected clients cannot be remotely erased.
 
 ## Agent access and edits
 
 See [MCP client setup](./MCP.md) for the local stdio bridge and configuration details.
 
-Agent writes are disabled by default. To permit them, set `STRATANOTE_AGENT_EDITS=1` on the server and restart it. Each person still has to select **Connect AI agent**, choose a subset of their notes and explicitly grant editing to that particular client. A read-only friend cannot grant editing. Turning off the server setting blocks existing agent writes too. Revoke past edit grants before re-enabling it if those grants should stay disabled. Only the owner or the corresponding person can revoke an agent.
+Agent writes start disabled. Set `STRATANOTE_AGENT_EDITS=1` on the server and restart it to let the owner enable writes. A read-only friend cannot authorize an editing agent.
+
+From 0.1.8, open **Settings → Sharing & MCP agents → Sharing permissions** as the owner. Save changes to apply them on this server, including to connected clients.
+
+- **Editors can follow all server notes** extends existing pre-0.1.8 editors to every current and future server note. For new invitations choose **Invite editor to all notes** or select specific notes. Explicitly limited invitations and readers stay limited.
+- **Allow agents with edit grants to write** controls writes for all editing agents. Turning it off leaves read access. Revoke a grant to remove access entirely.
+- **Agents can follow their editor’s notes** lets each editor authorize a client to follow all their notes. A client never gets more than its editor. Existing selected-note agents keep their original limits.
+- **Manage individual access** lets the owner restrict a following editor or agent to checked notes, restore eligibility, or revoke access. Reducing an editor’s scope also reduces access for their agents. A person can revoke their own agents.
+
+Turning off automatic access returns eligible grants to their saved selections, which may be empty. Turning it back on restores eligibility. All-note access includes new uploads, restored notes and renamed paths. Review sensitive content before enabling this option. Folders outside sync are unaffected.
+
+For an intentional migration, `STRATANOTE_ALL_EDITORS=1` seeds both all-note settings once if the server has no saved policy. Leave it unset for selected-note defaults. Saved settings survive restarts. Update the server before desktop clients. Before downgrading, disable both all-note settings and revoke grants you no longer want. Older servers only understand the last effective note lists and the operator write setting.
 
 Every accepted edit has a per-note revision, author label, stable author ID, author kind and server timestamp. Both people and tools must supply the current revision. A stale write returns HTTP 409 with the current shared version. Read it and reconcile before retrying. Restoring an earlier accessible revision appends a new attributed revision. No history is removed.
 

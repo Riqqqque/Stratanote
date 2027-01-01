@@ -1,4 +1,4 @@
-﻿import { randomBytes, randomUUID, createHash } from "node:crypto";
+import { randomBytes, randomUUID, createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -55,7 +55,8 @@ function validPath(path) {
   );
 }
 function validOrigin(value) {
-  const invalid = "Use HTTPS or loopback HTTP with an optional /stratanote path";
+  const invalid =
+    "Use HTTPS or loopback HTTP with an optional /stratanote path";
   // Check the raw path before URL normalizes dot segments and backslashes.
   requireThat(
     typeof value === "string" &&
@@ -140,8 +141,9 @@ function reconcile(db, owner, changes, at) {
   if (deleted.size) {
     // Grants bind to the lifetime of a note, never to a reused name.
     for (const user of db.users) {
-      if (user.scope)
-        user.scope = user.scope.filter((s) => !deleted.has(s.path));
+      for (const field of ["scope", "selected"])
+        if (user[field])
+          user[field] = user[field].filter((s) => !deleted.has(s.path));
     }
     db.invites = db.invites.filter(
       (i) => !i.scope.some((s) => deleted.has(s.path)),
@@ -157,6 +159,7 @@ export function createService({
   notes = [],
   owner = "Owner",
   allowAgentEdits = false,
+  allEditors = false,
   tls,
   now = Date.now,
 }) {
@@ -216,7 +219,61 @@ export function createService({
     for (const note of notes) addNote(seed, account, note, now());
     commit(seed);
   }
+  // An explicit operator opt-in seeds the first policy only. Later desktop
+  // choices survive restarts and cannot override the operator's write cap.
+  const initialPolicy = {
+    revision: 0,
+    editorsAll: allEditors,
+    agentsAll: allEditors,
+    agentEdits: true,
+  };
+  const policy = (db) => db.sharing ?? initialPolicy;
+  const agentWrites = (db) => allowAgentEdits && policy(db).agentEdits;
+  const follows = (db, u) =>
+    u.role === "edit" &&
+    !u.selectedOnly &&
+    (u.kind === "agent"
+      ? u.followAll === true && policy(db).agentsAll
+      : u.followAll !== false && policy(db).editorsAll);
+
+  // Persist the first visible revision at the moment access starts. Rebuild
+  // people first so a child grant can never outlive its parent's scope.
+  function refreshScopes(db) {
+    const live = db.files
+      .map((f) => f.versions.at(-1))
+      .filter((n) => n.text !== null);
+    const parents = new Map();
+    for (const u of db.users) {
+      if (u.kind === "owner")
+        parents.set(u.id, new Set(live.map((n) => n.path)));
+    }
+    for (const kind of ["friend", "agent"]) {
+      for (const u of db.users.filter((u) => u.kind === kind)) {
+        u.selected ??= u.scope;
+        const previous = new Map(u.scope.map((s) => [s.path, s]));
+        const selected = new Set(u.selected.map((s) => s.path));
+        const parent = parents.get(u.parentId);
+        const all = follows(db, u);
+        u.scope = live
+          .filter(
+            (n) =>
+              (all || selected.has(n.path)) &&
+              (kind !== "agent" || parent?.has(n.path)),
+          )
+          .map((n) => previous.get(n.path) ?? { path: n.path, first: n.rev });
+        if (kind === "friend")
+          parents.set(u.id, new Set(u.scope.map((s) => s.path)));
+      }
+    }
+  }
+  if (!state.sharing && allEditors) {
+    const migrated = structuredClone(state);
+    migrated.sharing = initialPolicy;
+    refreshScopes(migrated);
+    commit(migrated);
+  }
   const actions = new Set([
+    "access",
     "reconcile",
     "join",
     "add",
@@ -228,13 +285,13 @@ export function createService({
   ]);
   const isOwner = (account) => account.kind === "owner";
   const paths = (db, user) =>
-    isOwner(user)
+    isOwner(user) || (user.kind === "invite" && follows(db, user))
       ? db.files
           .filter((f) => f.versions.at(-1).text !== null)
           .map((f) => f.path)
       : user.scope.map((s) => s.path);
-  const canEdit = (user) =>
-    user.role === "edit" && (user.kind !== "agent" || allowAgentEdits);
+  const canEdit = (db, user) =>
+    user.role === "edit" && (user.kind !== "agent" || agentWrites(db));
   const identity = (db, token) => {
     const hash = token && digest(token);
     const user = db.users.find((u) => u.hash === hash);
@@ -245,7 +302,14 @@ export function createService({
     id: u.id,
     kind: u.kind,
     name: u.name,
-    role: canEdit(u) ? "edit" : "read",
+    role: canEdit(db, u) ? "edit" : "read",
+    followsAll: follows(db, u),
+    selectedOnly: u.selectedOnly === true,
+    canRestrict:
+      u.role === "edit" &&
+      (u.kind === "friend"
+        ? u.followAll !== false
+        : u.kind === "agent" && u.followAll === true),
     paths: paths(db, u),
     expires: u.expires,
     parentId: u.parentId,
@@ -262,13 +326,17 @@ export function createService({
       JSON.stringify([
         profile.id,
         profile.role,
-        allowAgentEdits,
+        agentWrites(db),
+        policy(db).revision,
+        profile.followsAll,
         notes.map((n) => [n.path, n.rev]),
       ]),
     );
     return {
       ...profile,
-      allowAgentEdits: allowAgentEdits && canEdit(user),
+      allowAgentEdits: agentWrites(db) && canEdit(db, user),
+      editorsAll: policy(db).editorsAll,
+      agentsAll: policy(db).agentsAll,
       notes,
       cursor,
     };
@@ -316,6 +384,7 @@ export function createService({
       if (action === "preview")
         return {
           inviter: invite.inviter,
+          followsAll: follows(db, invite),
           role: invite.role,
           paths: paths(db, invite),
           expires: invite.expires,
@@ -329,6 +398,7 @@ export function createService({
         hash: digest(token),
         role: invite.role,
         scope: invite.scope,
+        followAll: invite.followAll === true,
       });
       db.invites = db.invites.filter((i) => i !== invite);
       return { token, id };
@@ -336,6 +406,61 @@ export function createService({
     const user = identity(db, auth);
     const own = isOwner(user);
     const person = user.kind !== "agent";
+    if (action === "policy") {
+      allowed(own);
+      const current = policy(db);
+      if (Object.keys(body).length) {
+        requireThat(
+          body.revision === current.revision,
+          "Sharing settings changed. Reopen them.",
+          409,
+        );
+        const { editorsAll, agentsAll, agentEdits } = body;
+        requireThat(
+          [editorsAll, agentsAll, agentEdits].every(
+            (v) => typeof v === "boolean",
+          ),
+          "Choose each setting.",
+        );
+        allowed(!agentEdits || allowAgentEdits);
+        db.sharing = {
+          editorsAll,
+          agentsAll,
+          agentEdits,
+          revision: current.revision + 1,
+        };
+      }
+      return {
+        ...policy(db),
+        agentEdits: agentWrites(db),
+        agentCapable: allowAgentEdits,
+      };
+    }
+    if (action === "access") {
+      allowed(own);
+      const u = db.users.find((u) => u.id === body.id);
+      allowed(u && member(db, u).canRestrict);
+      requireThat(typeof body.selectedOnly === "boolean");
+      if (body.paths !== undefined) {
+        requireThat(body.selectedOnly && Array.isArray(body.paths));
+        const chosen = new Set(body.paths);
+        const parent =
+          u.kind === "agent" && db.users.find((p) => p.id === u.parentId);
+        const permitted = parent ? paths(db, parent) : paths(db, user);
+        for (const path of chosen) allowed(permitted.includes(path));
+        const selected = db.files
+          .filter((f) => chosen.has(f.path))
+          .map((f) => ({ path: f.path, first: f.versions.at(-1).rev }));
+        requireThat(
+          selected.every((s) => body.revisions?.[s.path] === s.first),
+          "Notes changed. Review access again.",
+          409,
+        );
+        u.selected = selected;
+      }
+      u.selectedOnly = body.selectedOnly;
+      return {};
+    }
     if (action === "snapshot") return view(db, user, false);
     if (action === "vault") return view(db, user, true);
     if (action === "reconcile") {
@@ -356,8 +481,15 @@ export function createService({
         (u) => !isOwner(u) && (own || u.parentId === user.id),
       );
       if (own) visible.push(...db.invites.filter((i) => i.expires > time));
-      if (action === "members")
-        return { members: visible.map((u) => member(db, u)) };
+      if (action === "members") {
+        const response = { members: visible.map((u) => member(db, u)) };
+        if (own)
+          response.choices = db.files
+            .map((f) => f.versions.at(-1))
+            .filter((n) => n.text !== null)
+            .map((n) => ({ path: n.path, rev: n.rev }));
+        return response;
+      }
       allowed(visible.some((u) => u.id === body.id));
       db.users = db.users.filter(
         (u) => u.id !== body.id && u.parentId !== body.id,
@@ -371,9 +503,16 @@ export function createService({
       const role = body.role ?? "read";
       requireThat(["edit", "read"].includes(role), "Invalid role");
       if (role === "edit")
-        allowed(canEdit(user) && (invite || allowAgentEdits));
+        allowed(canEdit(db, user) && (invite || agentWrites(db)));
+      if (body.followAll === true) {
+        allowed(
+          role === "edit" &&
+            (invite ? policy(db).editorsAll : policy(db).agentsAll),
+        );
+      }
       requireThat(
-        Array.isArray(body.paths) && body.paths.length,
+        Array.isArray(body.paths) &&
+          (body.paths.length || body.followAll === true),
         "Select at least one note",
       );
       const selected = new Set(body.paths);
@@ -396,6 +535,11 @@ export function createService({
         role,
         hash: digest(token),
         scope: grants,
+        // Old clients sending selected-only grants on an already-wide server
+        // cannot silently authorize future notes.
+        followAll:
+          body.followAll === true ||
+          (invite && !policy(db).editorsAll && body.followAll === undefined),
         parentId: user.id,
       };
       if (invite) {
@@ -434,7 +578,7 @@ export function createService({
         return {
           versions: versions.slice(first - 1).filter((n) => n.text !== null),
         };
-      allowed(canEdit(user));
+      allowed(canEdit(db, user));
       const current = versions.at(-1);
       if (rev !== current.rev)
         throw new Problem(409, "Revision changed", current);
@@ -493,13 +637,24 @@ export function createService({
       }
       const time = now();
       let next = state;
-      if (actions.has(action)) {
+      if (
+        actions.has(action) ||
+        (action === "policy" && Object.keys(body).length)
+      ) {
         if (action !== "join") identity(state, auth);
         next = structuredClone(state);
         next.invites = next.invites.filter((i) => i.expires > time);
       }
       const result = execute(next, action, body, auth, time);
-      if (next !== state) commit(next);
+      if (next !== state) {
+        if (
+          ["reconcile", "add", "join", "grant", "access", "policy"].includes(
+            action,
+          )
+        )
+          refreshScopes(next);
+        commit(next);
+      }
       res.end(JSON.stringify(result));
     } catch (e) {
       const error =
@@ -529,6 +684,7 @@ if (import.meta.main) {
     owner: env.STRATANOTE_OWNER || "Owner",
     notes: env.STRATANOTE_IMPORT ? json(env.STRATANOTE_IMPORT) : [],
     allowAgentEdits: env.STRATANOTE_AGENT_EDITS === "1",
+    allEditors: env.STRATANOTE_ALL_EDITORS === "1",
     tls: cert && { cert: readFileSync(cert), key: readFileSync(key) },
   });
   server.listen(
