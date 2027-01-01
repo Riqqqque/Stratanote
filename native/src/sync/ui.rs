@@ -94,6 +94,14 @@ impl Worker {
         } else if let Some(cfg) = &self.connection {
             items.push(Label(root.to_owned()));
             items.push(Text(cfg.server.endpoint.clone()));
+            if let Some(links) = &cfg.links {
+                items.push(Text(
+                    "Only these notes sync. Other files in this project stay private.".into(),
+                ));
+                for (remote, local) in links {
+                    items.push(Label(format!("{local} ↔ {remote}")));
+                }
+            }
             items.push(Text(self.status.clone()));
             if cfg.paused {
                 items.push(Primary("resume".into(), "Resume sync".into()));

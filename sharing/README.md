@@ -1,4 +1,4 @@
-﻿# Shared notes
+# Shared notes
 
 The desktop editor works without this service. Use the service only for notes you explicitly want other people or tools to see. For your own devices, [Vault sync](VAULT-SYNC.md) can explicitly connect an entire folder to the owner's private workspace. For friends, **Shared notes** presents only the notes granted to their identity. It never scans your local vault, follows file paths, fetches attachments or reads linked notes from disk.
 
@@ -24,7 +24,7 @@ For clients outside this computer, the operator must supply a trusted HTTPS endp
 
 The standalone server can also terminate TLS. Set both `STRATANOTE_TLS_CERT` and `STRATANOTE_TLS_KEY` to certificate chain and private key file paths and set `STRATANOTE_ORIGIN` to the matching HTTPS origin. Keep private keys outside the project and the shared data directory. Direct TLS keeps the same loopback listener. A remote site still needs an operator-managed route to the service. Configure the proxy to permit long-poll requests lasting at least eight seconds. Do not put an owner key in a URL.
 
-1. Connect as owner. Choose **New note** to start writing on the server, or **Share** on a local note to copy just that note. For an owner-synced folder, connect Shared notes to the same account and return to the local folder. **Share** checks that the saved revision matches the current server note before offering access. Select the exact note paths to share, the person's role and an expiration. Send the generated link privately. Anyone holding it can claim it until first use, revocation or expiry. Expiration ranges from one second to seven days.
+1. Connect as owner. Choose **New note** to start writing on the server, or **Share** on a local note to keep it synchronized in its original project. For an owner-synced folder, connect Shared notes to the same account and return to the local folder. **Share** checks that the saved revision matches the current server note before offering access. Select the exact note paths to share, the person's role and an expiration. Send the generated link privately. Anyone holding it can claim it until first use, revocation or expiry. Expiration ranges from one second to seven days.
 2. Your friend selects **Join shared notes**, pastes the complete link or selects **Scan QR image** for an invitation screenshot, then verifies the endpoint, inviter, note list and access before joining. The server origin travels in the link. A name is a display label supplied by the participant. Verify identities through a trusted channel.
 3. New notes stay outside an existing grant. Only the selected notes and their history from invitation creation onward are visible. **The entire text of every selected note is shared**, including references, filenames or sensitive details typed into that text. Review the contents first.
 4. The owner can cancel pending invitations or revoke a person and all their agent identities. Revocation blocks future requests. Previously downloaded copies, manually saved text and disconnected clients cannot be remotely erased.
@@ -38,6 +38,10 @@ Agent writes are disabled by default. To permit them, set `STRATANOTE_AGENT_EDIT
 Every accepted edit has a per-note revision, author label, stable author ID, author kind and server timestamp. Both people and tools must supply the current revision. A stale write returns HTTP 409 with the current shared version. Read it and reconcile before retrying. Restoring an earlier accessible revision appends a new attributed revision. No history is removed.
 
 ## Editing together
+
+From 0.1.7, **Share and keep in sync** connects the selected note in a local project. Keep writing in the same editor. The recipient can keep Shared notes open. Local renames in the app preserve the server name and the invitation. Trashing the original disconnects it and leaves the shared version available. Revoke access separately to stop sharing. Connections follow file paths, so use the app to move or remove linked notes and avoid replacing their files with unrelated content.
+
+If you shared a copy with an older release, choose **Share** on the original and enter the existing shared name. Review the two versions before choosing **Reconnect and sync my note**. Your local version becomes the next revision and the other version remains in history. No one needs to join again. Stratanote cannot infer a pairing from an old invitation alone.
 
 Open shared workspaces receive scoped change notifications. A write carries its source revision. After losing connectivity, a client retries from its local outbox. Separate line replacements can merge automatically. Overlapping or ambiguous changes stay in **Shared notes** for review. Review or copy a draft before discarding it. Removing a note also invalidates affected grants. Recovery of an unsubmitted draft for a removed note is available while the identity remains authorized. A revoked session clears its shared cache and drafts when revocation is detected.
 

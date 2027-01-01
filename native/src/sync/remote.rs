@@ -176,11 +176,19 @@ impl Remote {
         decision: Option<Decision>,
         cancelled: &AtomicBool,
     ) -> Result<Update> {
-        let snapshot = self.snapshot(&cfg.server, Some(&cfg.id))?;
+        let mut snapshot = self.snapshot(&cfg.server, Some(&cfg.id))?;
+        if let Some(links) = &cfg.links {
+            snapshot.notes.retain(|n| links.contains_key(&n.path));
+            if snapshot.notes.len() != links.len() {
+                return Err(Failure::Other(
+                    "A linked server note is missing. Review sharing.".into(),
+                ));
+            }
+        }
         // Watch from the read snapshot so concurrent changes in an upload
         // response are picked up on the next pass as well.
         let cursor = snapshot.cursor.clone();
-        let input = local_notes(vault.snapshot()?);
+        let input = cfg.input(vault)?;
         let mut plan = reconcile(input, snapshot, &cfg.base, decision)?;
         for range in batches(&cfg.id, &plan.push, MAX_REQUEST)? {
             let slice = &plan.push[range.clone()];
@@ -188,7 +196,7 @@ impl Remote {
                 owner_id: &cfg.id,
                 changes: slice,
             })?;
-            let now = local_notes(vault.snapshot()?);
+            let now = cfg.input(vault)?;
             if slice.iter().any(|n| now.get(&n.path) != n.text.as_ref()) {
                 return Err(Failure::Other(
                     "Local notes changed. Sync will retry.".into(),
@@ -217,7 +225,7 @@ pub(crate) fn manage(
 ) -> std::result::Result<serde_json::Value, String> {
     use serde_json::{json, Value};
     let cfg = Config::load(root)?
-        .filter(|c| !c.paused)
+        .filter(|c| !c.paused && c.links.is_none())
         .ok_or("This notebook needs an active owner connection.")?;
     let remote = Remote::new().map_err(|e| e.message())?;
     let snapshot = remote

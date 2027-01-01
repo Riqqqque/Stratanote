@@ -236,10 +236,9 @@ impl App {
                 a.action(cmd, "")
             }
         } else {
-            let managed = std::path::Path::new(&a.ws.root)
-                .parent()
-                .is_some_and(|p| storage::collection(p).unwrap_or(true));
-            if !managed && crate::sharing::enabled() {
+            // Switching back to a project explicitly pauses sharing. An active
+            // invitation must resume even if the prior folder was private.
+            if crate::sharing::enabled() {
                 if let Err(e) = a.ensure_worker(Service::Sharing) {
                     a.error(e)
                 }
@@ -755,6 +754,7 @@ impl App {
             }
         }
         let _ = self.send(Service::Sync, Command::FinishSync);
+        let _ = self.send(Service::Sharing, Command::FinishSync);
         self.workers.clear();
         true
     }

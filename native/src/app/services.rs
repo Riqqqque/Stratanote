@@ -153,13 +153,19 @@ impl App {
                 .get(&path)
                 .ok_or("Open a note first.")?
                 .clone();
-            let mut fields = Fields::from([("path".into(), path), ("text".into(), text)]);
-            if let Some((endpoint, owner)) = crate::sync::connected_owner(&self.ws.root)? {
+            let mut fields = Fields::from([("path".into(), path.clone()), ("text".into(), text)]);
+            if let Some((endpoint, owner, remote)) =
+                crate::sync::connected_owner(&self.ws.root, &path)?
+            {
+                fields.insert("path".into(), remote);
                 fields.insert("endpoint".into(), endpoint);
                 fields.insert("owner".into(), owner);
-            } else if fields["text"].contains("Attachments/") {
-                let copy = crate::photos::share_copy(&self.ws.root, &fields["text"])?;
-                fields.insert("text".into(), copy);
+            } else {
+                fields.insert("root".into(), self.ws.root.clone());
+                if fields["text"].contains("Attachments/") {
+                    let copy = crate::photos::share_copy(&self.ws.root, &fields["text"])?;
+                    fields.insert("packed".into(), copy);
+                }
             }
             self.send(
                 Service::Sharing,
@@ -235,6 +241,42 @@ impl App {
                 self.prefs.save()?;
             }
             Event::Status(s) => self.workers.get_mut(&k).unwrap().status = s,
+            Event::LinkNote(link)
+                if k == Service::Sharing
+                    && visible
+                    && self.local()
+                    && self.ws.root == link.root =>
+            {
+                if !self.flush() {
+                    return Ok(());
+                }
+                let vault = storage::Vault::pinned(&link.root)?;
+                // Retire the old writer before changing its persisted scope.
+                self.workers.remove(&Service::Sync);
+                let result = link.install(&vault);
+                if crate::sync::enabled(&link.root) {
+                    self.ensure_worker(Service::Sync)?;
+                }
+                result?;
+                if link.original != link.packed {
+                    self.reload()?;
+                }
+                if link.invite {
+                    self.send(
+                        Service::Sharing,
+                        Command::Action(
+                            "linked".into(),
+                            Fields::from([
+                                ("path".into(), link.remote),
+                                ("text".into(), link.packed),
+                            ]),
+                        ),
+                    )?;
+                } else {
+                    self.dismiss();
+                    self.notice = "Reconnected · existing invitations still work".into();
+                }
+            }
             Event::Rescan => self.reload()?,
             Event::FocusShared(path, Some((x, y))) if self.ws.shared && self.mode != Mode::Note => {
                 self.refresh_graph();

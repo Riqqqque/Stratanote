@@ -66,6 +66,12 @@ pub fn run(rx: Receiver<Command>, out: Out) {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match next {
+            Ok(Command::FinishSync) if !worker.joining => {
+                if let Err(error) = worker.finish_sync() {
+                    worker.error(error);
+                }
+                break;
+            }
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 // A consumed single-use invite must have its issued credential
                 // journaled even if the user closed during the join request.
@@ -147,7 +153,7 @@ struct Worker {
     due: Option<Instant>,
     status: String,
     screen: Screen,
-    created: Option<(String, bool, Option<(f32, f32)>)>,
+    created: Option<(String, Option<(f32, f32)>)>,
 }
 
 impl Worker {
@@ -224,7 +230,7 @@ impl Worker {
                 if self.working || !self.active {
                     return Err("Wait for the shared workspace to finish updating.".into());
                 }
-                self.create_on_server(path, String::new(), false, Some((x, y)))?;
+                self.create_on_server(path, String::new(), Some((x, y)))?;
             }
             Command::Action(id, _) if id == "quick_new" => {
                 if self.working || self.created.is_some() {
@@ -237,7 +243,7 @@ impl Worker {
                 // includes them, and add still rejects simultaneous collisions.
                 self.call(Lane::Action, "vault", json!({}), |w, vault| {
                     let path = next_server_note(&vault, &w.current()?.snapshot().id)?;
-                    w.create_on_server(path, String::new(), false, None)
+                    w.create_on_server(path, String::new(), None)
                 })?;
             }
             Command::Action(id, fields) if self.open && !self.working => {
@@ -530,16 +536,13 @@ impl Worker {
         } else if !self.active {
             self.announce();
         }
-        if let Some((path, invite, point)) = self.created.take() {
+        if let Some((path, point)) = self.created.take() {
             if self.current()?.snapshot().note(&path).is_some() {
                 self.emit(Event::FocusShared(path.clone(), point));
-                if invite && self.open {
-                    self.invite_note(&path)?;
-                }
             } else {
                 // A snapshot requested before the add can arrive after it.
                 if self.due.is_some() {
-                    self.created = Some((path, invite, point));
+                    self.created = Some((path, point));
                 } else {
                     self.error("The new shared note is no longer available.".into());
                 }
@@ -561,6 +564,26 @@ impl Worker {
             })?;
         } else {
             self.watch()?;
+        }
+        Ok(())
+    }
+
+    fn finish_sync(&mut self) -> Result<()> {
+        // Skip the typing debounce on exit. A timeout leaves the durable outbox for next launch.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        if !self.syncing {
+            self.schedule(0);
+        }
+        while self.active && Instant::now() < deadline && self.current()?.next_write().is_some() {
+            self.advance()?;
+            if !self.syncing {
+                break; // No request left, or the next attempt requires a retry delay.
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(packet) = self.incoming.recv_timeout(remaining) else {
+                break;
+            };
+            self.finish(packet)?;
         }
         Ok(())
     }

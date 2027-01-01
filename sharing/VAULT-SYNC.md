@@ -1,6 +1,6 @@
 # Sync a private Markdown vault
 
-The editor works offline. Vault sync is optional and starts only after you connect an ordinary local folder. Use **Shared notes** instead if you only want to exchange selected notes.
+The editor works offline. Vault sync is optional and starts only after you connect an ordinary local folder. Choose **Share** in the editor to sync only selected notes. In that mode **Vault sync** lists the exact connections and offers pause, resume, conflict review and disconnect. Disconnecting preserves the files and existing server access. Whole-folder sync needs a separate confirmation.
 
 ## Connect as owner
 
@@ -14,8 +14,8 @@ The client remembers this choice separately per local folder in the current Wind
 
 ## Changes and conflicts
 
-- Changes sync while the connected folder is open. The server notifies open clients of changes through long polling. Local edits wake sync after a short delay. Save locally and use F5 to rescan changes from external programs.
-- When offline, keep editing the local files. The next successful sync distinguishes changes made on just one side from competing edits since the last common version. Simultaneous changes to the same text converge. Different changes to the same note require review. Open **Vault sync**, compare both versions and choose a side. Using server text preserves your local edit as a separate note that also syncs. Sending local text adds a server revision.
+- Changes sync while the connected folder is open. The server notifies open clients of changes through long polling. Local edits wake sync after a short delay. Saved changes from external programs also wake sync. F5 is available for a manual rescan.
+- When offline, keep editing the local files. The next successful sync distinguishes changes made on just one side from competing edits since the last common version. Simultaneous changes to the same text converge. Different changes to the same note require review. Open **Vault sync**, compare both versions and choose a side. Using server text preserves your local edit as a separate note. The copy stays local in selected-note mode and also syncs in whole-folder mode. Sending local text adds a server revision.
 - Deletions require review before propagating in either direction. Local removals use Trash. Removing a server note revokes its grants and cancels affected pending invitations. Restoring the same path does not reinstate them. A rename appears as a new note and a deletion to review. Grant access to the new path separately.
 - **Pause sync** stops further sync requests for this folder, preserving the baseline. **Resume sync** reconciles accumulated changes. **Disconnect** forgets the connection and its baseline. Neither action erases files, revokes grants or cancels a request already accepted by the server.
 - If the owner identity differs, the server has lost previously synchronized revisions, or filename capitalization conflicts, resolve that issue first. Do not disconnect and reconnect blindly. Save both copies independently and review the next connection as a fresh merge.

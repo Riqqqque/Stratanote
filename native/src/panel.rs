@@ -44,6 +44,7 @@ pub enum Event {
     Status(String),
     Working(bool),
     Error(String),
+    LinkNote(Box<crate::sync::NoteLink>),
     FocusShared(String, Option<(f32, f32)>),
     Shared(String, bool, bool, Fields, String), // enter/refresh, workspace name, can_edit, map of path->text (drafts included)
     Acknowledged(String, String),

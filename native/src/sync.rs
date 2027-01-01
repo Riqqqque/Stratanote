@@ -1,6 +1,8 @@
 //! Optional two-way owner sync. This worker stays bound to a single local vault.
 //! All local writes happen here, never in a network thread.
 mod config;
+mod links;
+pub(crate) use links::{change_path, NoteLink};
 mod plan;
 mod remote;
 pub(crate) use remote::manage;
@@ -8,6 +10,10 @@ mod ui;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) fn forget_test_links(root: &str) {
+    config::forget(root).unwrap()
+}
 
 use crate::{
     panel::{Command, Event, Fields, Out},
@@ -27,7 +33,10 @@ use std::{
 };
 
 pub fn enabled(root: &str) -> bool {
-    !root.is_empty() && config::location(root).is_ok_and(|file| file.is_file())
+    !root.is_empty()
+        && [config::location(root), config::selected(root)]
+            .into_iter()
+            .any(|path| path.is_ok_and(|file| file.is_file()))
 }
 
 // A paused or unreadable connection still counts as configured. Fail
@@ -35,7 +44,7 @@ pub fn enabled(root: &str) -> bool {
 pub(crate) fn configured_in_path(path: &std::path::Path) -> Result<bool, String> {
     for ancestor in path.ancestors() {
         let name = ancestor.to_str().ok_or("Unsupported folder name.")?;
-        if config::location(name)?
+        if config::existing(name)?
             .try_exists()
             .map_err(|e| e.to_string())?
         {
@@ -45,19 +54,41 @@ pub(crate) fn configured_in_path(path: &std::path::Path) -> Result<bool, String>
     Ok(false)
 }
 
+pub(crate) fn scoped(root: &str) -> bool {
+    config::selected(root).is_ok_and(|p| p.is_file())
+}
+
 /// Include tombstones and paused connections. A name that looks free on disk
 /// may still identify a shared note while an offline change awaits review.
 pub(crate) fn previous_paths(root: &str) -> Result<Vec<String>, String> {
     Ok(Config::load(root)?
-        .map(|cfg| cfg.base.into_keys().collect())
+        .map(|cfg| match cfg.links {
+            Some(links) => links.into_values().collect(),
+            None => cfg.base.into_keys().collect(),
+        })
         .unwrap_or_default())
 }
 
 /// Used for checking that a Share button targets the same owner's workspace.
-pub(crate) fn connected_owner(root: &str) -> Result<Option<(String, String)>, String> {
-    Ok(Config::load(root)?
-        .filter(|cfg| !cfg.paused)
-        .map(|cfg| (cfg.server.endpoint, cfg.id)))
+pub(crate) fn connected_owner(
+    root: &str,
+    path: &str,
+) -> Result<Option<(String, String, String)>, String> {
+    let Some(cfg) = Config::load(root)? else {
+        return Ok(None);
+    };
+    if cfg.paused {
+        return Err("Resume sync in Vault sync before sharing.".into());
+    }
+    let remote = if let Some(links) = cfg.links {
+        let Some((remote, _)) = links.into_iter().find(|(_, p)| p == path) else {
+            return Ok(None);
+        };
+        remote
+    } else {
+        path.to_owned()
+    };
+    Ok(Some((cfg.server.endpoint, cfg.id, remote)))
 }
 
 enum Screen {
@@ -223,7 +254,8 @@ impl Worker {
                 // This event follows a durable, already debounced local write.
                 // One request may run at a time. Additional edits queue a fresh scan.
                 self.schedule(0);
-                if self.status == "Vault synchronized" {
+                if self.status == "Vault synchronized" || self.status == "Shared notes synchronized"
+                {
                     self.status("Vault changes pending");
                 }
             }
@@ -315,6 +347,7 @@ impl Worker {
                     id: preview.id.clone(),
                     paused: false,
                     base: Default::default(),
+                    links: None,
                 };
                 cfg.save()?;
                 self.connection = Some(Arc::new(cfg));
@@ -429,7 +462,16 @@ impl Worker {
         if connection.paused {
             return Ok(());
         }
-        let plan = update.plan;
+        let mut plan = update.plan;
+        if let Some(links) = &connection.links {
+            for change in &mut plan.pull {
+                if let Some(local) = links.get(&change.path) {
+                    change.path.clone_from(local);
+                } else if !plan.copied || change.before.is_some() {
+                    return Err("Outside the selected notes.".into());
+                }
+            }
+        }
         if !plan.pull.is_empty() {
             // Vault compares each expected body under its journal lock. Local
             // removals use the same recoverable Trash as the editor.
@@ -444,6 +486,7 @@ impl Worker {
                 return Err(error);
             }
         }
+        let scoped = connection.links.is_some();
         self.review = plan.review;
         if plan.copied {
             self.schedule(650);
@@ -453,7 +496,11 @@ impl Worker {
         } else if self.due.is_some() {
             self.status("Vault changes pending");
         } else {
-            self.status("Vault synchronized");
+            self.status(if scoped {
+                "Shared notes synchronized"
+            } else {
+                "Vault synchronized"
+            });
         }
         self.listen(update.cursor)
     }

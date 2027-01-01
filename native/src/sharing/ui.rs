@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 pub(super) enum Screen {
     Home,
-    Publish(String),
+    Publish(LocalShare),
+    Reconnect(LocalShare, Note),
     Other,
     Preview {
         endpoint: String,
@@ -38,6 +39,14 @@ pub(super) enum Screen {
     },
     Revoke(String),
     Disconnect,
+}
+
+#[derive(Clone)]
+pub(super) struct LocalShare {
+    root: String,
+    path: String,
+    original: String,
+    packed: String,
 }
 
 #[derive(Deserialize)]
@@ -348,11 +357,73 @@ impl Worker {
         )
     }
 
+    fn link_original(&mut self, local: LocalShare, note: Note, invite: bool) -> Result<()> {
+        let session = self.current()?;
+        if self.active
+            || !session.cache.paused
+            || session.snapshot().kind != "owner"
+            || !session.drafts.is_empty()
+        {
+            return Err("Finish shared edits and return to your project before linking.".into());
+        }
+        if self.open {
+            self.emit(Event::LinkNote(Box::new(crate::sync::NoteLink {
+                root: local.root,
+                local: local.path,
+                original: local.original,
+                packed: local.packed,
+                remote: note.path,
+                server_text: note.text,
+                rev: note.rev,
+                invite,
+                endpoint: session.endpoint.clone(),
+                owner: session.snapshot().id.clone(),
+                key: session.token.clone(),
+            })));
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, local: LocalShare, path: String) -> Result<()> {
+        if !valid_note_name(&path) {
+            return Err("Enter a valid Markdown name.".into());
+        }
+        let s = self.current()?;
+        if self.active || !s.cache.paused || !s.drafts.is_empty() || s.snapshot().kind != "owner" {
+            return Err("Finish pending shared changes before linking this note.".into());
+        }
+        self.call(Lane::Action, "snapshot", json!({}), move |w, value| {
+            let snap: Snapshot = parse(value)?;
+            snap.validate()?;
+            if !w.current()?.snapshot().same_identity(&snap) {return Err("Server identity changed.".into())}
+            if !w.open {return Ok(())}
+            if let Some(existing) = snap.note(&path) {
+                let mut items = vec![
+                    Text(format!("Reconnect {} to {}? Everyone with access will see your edits. No new invitation is needed.",local.path,path))
+                ];
+                if existing.text != local.packed {
+                    items.extend([Label("Your note".into()),Code(local.packed.clone()),
+                        Label("Shared note".into()),Code(existing.text.clone()),
+                        Text("Your version will become the next revision. The previous version stays in history.".into())]);
+                }
+                items.extend([Primary("reconnect".into(),"Reconnect and sync my note".into()),back()]);
+                w.page(Screen::Reconnect(local,existing.clone()),Page::new("Already shared",items));
+                return Ok(())
+            }
+            w.call(Lane::Action,"add",json!({"path":path,"text":local.packed}),move |w, mut response|{
+                let note: Note = parse(response["note"].take())?;
+                if note.path!=path || note.rev!=1 || note.text!=local.packed {
+                    return Err("Server did not confirm this note.".into());
+                }
+                w.link_original(local,note,true)
+            })
+        })
+    }
+
     pub(super) fn create_on_server(
         &mut self,
         path: String,
         text: String,
-        invite: bool,
         point: Option<(f32, f32)>,
     ) -> Result<()> {
         if self.current()?.snapshot().kind != "owner" || !valid_note_name(&path) {
@@ -373,12 +444,10 @@ impl Worker {
                 if let Some(s) = w.session.as_mut() {
                     s.cache.paused = false;
                 }
-                w.created = Some((path, invite, point));
+                w.created = Some((path, point));
                 w.schedule(0);
                 w.commit()?;
-                if !invite {
-                    w.hide();
-                }
+                w.hide();
                 Ok(())
             },
         )
@@ -815,7 +884,7 @@ impl Worker {
             "publish_local" => {
                 let Some(s)=&self.session else {
                     self.page(Screen::Other,Page::new("Share this note",vec![
-                        Text("Connect to your server, then choose Share on a local note to copy it there.".into()),
+                        Text("Connect to your server, then choose Share on a local note to keep it in sync.".into()),
                         Primary("owner".into(),"Connect as owner".into()),back()
                     ]));
                     return Ok(());
@@ -830,19 +899,26 @@ impl Worker {
                     return self.invite_synced(path,text);
                 }
                 let name=path.rsplit('/').next().unwrap_or(&path);
+                let root=required(&values,"root","the project")?;
+                let packed=values.get("packed").cloned().unwrap_or_else(||text.clone());
                 let items=vec![
-                    Text(format!("Copy this note and its photos to {}. The local original stays separate. Continue editing the shared copy with friends.",s.endpoint)),
+                    Text(format!("Keep this note in sync with {}. Friends see future edits. Photos are embedded in this note. Other project files stay private.",s.endpoint)),
                     Input("path".into(),"Shared note name".into(),name.into(),false),
-                    Primary("publish".into(),"Copy and invite".into()),back()
+                    Primary("publish".into(),"Share and keep in sync".into()),back()
                 ];
-                self.page(Screen::Publish(text),Page::new("Share this note",items));
+                self.page(Screen::Publish(LocalShare{root,path,original:text,packed}),Page::new("Share this note",items));
             }
             "publish" => {
-                let Screen::Publish(text)=&self.screen else{return Err(invalid.into())};
+                let Screen::Publish(local)=&self.screen else{return Err(invalid.into())};
                 let mut path=required(&values,"path","a note name")?;
                 if !path.to_ascii_lowercase().ends_with(".md"){path.push_str(".md")}
-                self.create_on_server(path,text.clone(),true,None)?;
+                self.publish(local.clone(),path)?;
             }
+            "reconnect" => {
+                let Screen::Reconnect(local,note)=&self.screen else{return Err(invalid.into())};
+                self.link_original(local.clone(),note.clone(),false)?;
+            }
+            "linked" => self.invite_synced(required(&values,"path","a note")?,values.get("text").ok_or(invalid)?.clone())?,
             "quick_invite" if self.active => self.invite_note(&required(&values,"path","a note")?)?,
             "owner" if self.session.is_none() => self.page(
                 Screen::Other,
@@ -964,7 +1040,7 @@ impl Worker {
                     return Err("Enter a relative Markdown path.".into());
                 }
                 let text = values.get("text").ok_or("Missing Markdown text.")?;
-                self.create_on_server(path,text.clone(),false,None)?;
+                self.create_on_server(path,text.clone(),None)?;
             }
             "history" => {
                 let mut items = vec![back()];

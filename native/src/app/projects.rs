@@ -9,7 +9,9 @@ fn project_name(path: &str) -> &str {
 }
 
 fn status(path: &str) -> &'static str {
-    if crate::sync::enabled(path) {
+    if crate::sync::scoped(path) {
+        "Selected notes shared"
+    } else if crate::sync::enabled(path) {
         "Sync configured"
     } else if crate::sync::configured_in_path(Path::new(path)).unwrap_or(true) {
         "Check parent sync"

@@ -31,7 +31,7 @@ pub(super) struct Revision {
 }
 
 impl Revision {
-    fn mark(&self) -> Mark {
+    pub(super) fn mark(&self) -> Mark {
         Mark {
             rev: self.rev,
             hash: self.text.as_deref().map(fingerprint),

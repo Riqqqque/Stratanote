@@ -203,6 +203,7 @@ fn owner_binding_and_request_size_checks() {
         server: Server::new("https://notes.invalid", "test").unwrap(),
         id: OWNER.into(),
         paused: false,
+        links: None,
         base: base(),
     };
     assert!(cfg.check_binding("second").is_err());
@@ -355,6 +356,7 @@ fn mcp_sharing_checks_owner_revisions_and_filters_results() {
         server: Server::new(&format!("http://{}", f.server), "synthetic-key").unwrap(),
         id: OWNER.into(),
         paused: false,
+        links: None,
         base: Default::default(),
     };
     cfg.save().unwrap();
@@ -438,6 +440,7 @@ fn automatic_names_reserve_previous_paths_even_while_paused() {
         server,
         id: OWNER.into(),
         paused: true,
+        links: None,
         base,
     }
     .save()
@@ -524,4 +527,44 @@ fn loopback_review_sync_pause_restart_and_disconnect() {
     assert!(!enabled(fixture.root()));
     assert_eq!(fs::read_to_string(&draft).unwrap(), "last edit");
     assert_eq!(fixture.notes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn selective_sync_follows_renames_and_detaches_on_trash() {
+    let f = Fixture::new();
+    let vault = Vault::pinned(f.root()).unwrap();
+    fs::write(f.folder.join(FILE), "download").unwrap();
+    fs::write(f.folder.join("Private.md"), "private").unwrap();
+    let link = NoteLink {
+        root: f.root().into(),
+        local: FILE.into(),
+        remote: "Server.md".into(),
+        original: "download".into(),
+        packed: "download".into(),
+        server_text: "download".into(),
+        rev: 1,
+        endpoint: format!("http://{}", f.server),
+        owner: OWNER.into(),
+        key: "synthetic-key".into(),
+        invite: false,
+    };
+    link.install(&vault).unwrap();
+    assert!(!config::location(f.root()).unwrap().exists());
+    assert!(scoped(f.root()));
+    assert!(connected_owner(f.root(), "Private.md").unwrap().is_none());
+    assert!(change_path(f.root(), FILE, None, || Err("failed".into())).is_err());
+    assert!(connected_owner(f.root(), FILE).unwrap().is_some());
+    change_path(f.root(), FILE, Some("Next.md"), || {
+        fs::rename(f.folder.join(FILE), f.folder.join("Next.md")).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    fs::write(f.folder.join(FILE), "do not send").unwrap();
+    let cfg = Config::load(f.root()).unwrap().unwrap();
+    assert_eq!(
+        cfg.input(&vault).unwrap(),
+        Local::from([("Server.md".into(), "download".into())])
+    );
+    change_path(f.root(), "Next.md", None, || Ok(())).unwrap();
+    assert!(!enabled(f.root()));
 }

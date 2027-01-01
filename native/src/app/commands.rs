@@ -230,7 +230,7 @@ impl App {
                     let new = valid_name(&fields["path"])?;
                     let delta = self.ws.index.rename(&path, &new)?;
                     if !delta.is_empty() {
-                        self.ws.change(delta)?;
+                        self.change_note_path(&path, Some(&new), delta)?;
                         self.graph.rename_pin(&path, Some(&new));
                         if let Some(e) = self.editors.remove(&path) {
                             self.editors.insert(new.clone(), e);
@@ -251,7 +251,7 @@ impl App {
                         self.open(&new);
                     }
                 } else {
-                    self.ws.change([(path.clone(), None)].into())?;
+                    self.change_note_path(&path, None, [(path.clone(), None)].into())?;
                     self.graph.rename_pin(&path, None);
                     self.dismiss();
                     self.close_tab(&path);
@@ -261,6 +261,23 @@ impl App {
             }
         }
         Ok(())
+    }
+    fn change_note_path(
+        &mut self,
+        old: &str,
+        new: Option<&str>,
+        delta: std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<()> {
+        if !crate::sync::scoped(&self.ws.root) {
+            return self.ws.change(delta);
+        }
+        self.workers.remove(&Service::Sync);
+        let root = self.ws.root.clone();
+        let changed = crate::sync::change_path(&root, old, new, || self.ws.change(delta));
+        if crate::sync::enabled(&root) {
+            self.ensure_worker(Service::Sync)?;
+        }
+        changed
     }
     pub(super) fn action(&mut self, cmd: &str, p: &str) {
         if let Err(e) = self.run(cmd, p) {

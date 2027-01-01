@@ -470,3 +470,289 @@ fn invitations_and_origins_are_reviewable_before_contact() {
     assert!(decode_bitmap(&[]).is_err());
     assert_eq!(decode(img).unwrap(), link);
 }
+
+#[test]
+fn close_delivers_the_last_shared_edit_without_waiting_for_a_watch() {
+    use crate::panel::{Command, Event, Out};
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Duration,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = temporary_store();
+    let s = Session::new(
+        format!("http://{addr}"),
+        "a".repeat(43),
+        snapshot("base", 1),
+        false,
+    )
+    .unwrap();
+    store.commit(&s).unwrap();
+    let (out, events) = Out::channel();
+    let mut w = super::Worker::with_store(out, Store(store.0.clone())).unwrap();
+    w.announce();
+    w.waiting = true;
+    w.due = None;
+    w.command(Command::Edit(PATH.into(), "base".into(), "last".into()))
+        .unwrap();
+    assert!(events
+        .try_iter()
+        .any(|e| matches!(e, Event::Acknowledged(..))));
+    assert_eq!(store.load().unwrap().unwrap().drafts[PATH].text, "last");
+
+    let server = thread::spawn(move || {
+        for action in ["snapshot", "write"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut header = String::new();
+            input.read_line(&mut header).unwrap();
+            assert!(header.starts_with(&format!("POST /api/{action} ")));
+            let length = input
+                .by_ref()
+                .lines()
+                .map(|line| line.unwrap().to_ascii_lowercase())
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| line.strip_prefix("content-length: ")?.parse::<usize>().ok())
+                .last()
+                .unwrap();
+            let mut body = vec![0; length];
+            input.read_exact(&mut body).unwrap();
+            let reply = if action == "snapshot" {
+                json!(snapshot("base", 1))
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    json!({"path":PATH, "rev":1, "text":"last"})
+                );
+                json!({"note": snapshot("last", 2).notes[0]})
+            }
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        }
+    });
+    let result = w.finish_sync();
+    // Unblock accept if a regression skipped one of the two requests.
+    if !w.current().is_ok_and(|s| s.drafts.is_empty()) {
+        drop(TcpStream::connect(addr));
+    }
+    server.join().unwrap();
+    result.unwrap();
+    let saved = store.load().unwrap().unwrap();
+    assert!(saved.drafts.is_empty());
+    assert_eq!(saved.snapshot().note(PATH).unwrap().rev, 2);
+    drop(w);
+    store.clear().unwrap();
+    fs::remove_file(store.0.join("shared.lock")).unwrap();
+    fs::remove_dir(store.0).unwrap();
+}
+
+// Exercise the real invite, wait, reconcile and write endpoints with two native
+// clients. The server starts on an ephemeral loopback port and exits on EOF.
+#[test]
+fn private_note_stays_live_after_invite_and_guest_restart() {
+    use super::Worker;
+    use crate::{
+        panel::{Command, Event, Fields, Item, Out},
+        storage::Vault,
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+        sync::{mpsc, Arc},
+        time::{Duration, Instant},
+    };
+
+    fn pump(w: &mut Worker, ready: impl Fn(&Worker) -> bool) {
+        let until = Instant::now() + Duration::from_secs(8);
+        while !ready(w) {
+            assert!(Instant::now() < until, "client timeout: {}", w.status);
+            w.advance().unwrap();
+            if let Ok(p) = w.incoming.recv_timeout(Duration::from_millis(15)) {
+                w.finish(p).unwrap();
+            }
+        }
+    }
+    let temp = temporary_store();
+    let mut server=std::process::Command::new("node")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sharing"))
+        .args(["--input-type=module","-e",r#"
+          import {createService} from './server.mjs';
+          const {server, ownerToken} = createService({dir:process.argv[1],notes:[{path:'Other.md',text:'other'}]});
+          process.stdin.on('end',()=>process.exit(0)).resume();
+          server.listen(0,'127.0.0.1',()=>console.log(server.address().port,ownerToken));"#])
+        .arg(temp.0.join("server")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let line = BufReader::new(server.stdout.take().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    let (port, key) = line.split_once(' ').unwrap();
+    let folder = temp.0.join("project");
+    fs::create_dir(&folder).unwrap();
+    let root = folder.canonicalize().unwrap().to_str().unwrap().to_string();
+    let file = folder.join("Untitled.md");
+    fs::write(&file, "").unwrap();
+    fs::write(folder.join("Private.md"), "never send").unwrap();
+    let vault = Arc::new(Vault::pinned(&root).unwrap());
+    let (out, events) = Out::channel();
+    let mut owner = Worker::with_store(out, Store(temp.0.join("owner"))).unwrap();
+    owner.command(Command::Open).unwrap();
+    owner
+        .action(
+            "connect",
+            [
+                ("endpoint", format!("http://127.0.0.1:{port}")),
+                ("token", key.into()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect::<Fields>(),
+        )
+        .unwrap();
+    pump(&mut owner, |w| w.active);
+    owner.command(Command::Open).unwrap();
+    owner.action("pause", Fields::new()).unwrap();
+    owner.command(Command::Open).unwrap();
+    owner
+        .action(
+            "publish_local",
+            Fields::from([
+                ("root".into(), root.clone()),
+                ("path".into(), "Untitled.md".into()),
+                ("text".into(), String::new()),
+            ]),
+        )
+        .unwrap();
+    owner
+        .action("publish", Fields::from([("path".into(), PATH.into())]))
+        .unwrap();
+    pump(&mut owner, |w| !w.working);
+    let link = events
+        .try_iter()
+        .find_map(|e| {
+            if let Event::LinkNote(l) = e {
+                Some(l)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert!(link.invite);
+    link.install(&vault).unwrap();
+    assert!(link.install(&vault).is_err());
+    assert!(!owner.active);
+    owner
+        .action(
+            "linked",
+            Fields::from([("path".into(), PATH.into()), ("text".into(), String::new())]),
+        )
+        .unwrap();
+    pump(&mut owner, |w| !w.working);
+    owner
+        .action(
+            "grant",
+            Fields::from([
+                ("n0".into(), "1".into()),
+                ("edit".into(), "1".into()),
+                ("ttl".into(), "1".into()),
+            ]),
+        )
+        .unwrap();
+    pump(&mut owner, |w| !w.working);
+    let invite = events
+        .try_iter()
+        .find_map(|e| {
+            if let Event::Show(p) = e {
+                p.items.into_iter().find_map(|item| {
+                    if let Item::Qr(q) = item {
+                        Some(q)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let guest = || Worker::with_store(Out::channel().0, Store(temp.0.join("guest"))).unwrap();
+    let mut friend = guest();
+    friend.command(Command::Open).unwrap();
+    friend
+        .action("preview", Fields::from([("link".into(), invite)]))
+        .unwrap();
+    pump(&mut friend, |w| !w.working);
+    friend
+        .action("join", Fields::from([("name".into(), "Peer".into())]))
+        .unwrap();
+    pump(&mut friend, |w| w.active);
+    assert_eq!(
+        friend.current().unwrap().visible(),
+        Fields::from([(PATH.into(), String::new())])
+    );
+    let (tx, rx) = mpsc::channel();
+    let (out, updates) = Out::channel();
+    let handle = std::thread::spawn(move || crate::sync::run(root, vault, rx, out));
+    let synced = || loop {
+        match updates.recv_timeout(Duration::from_secs(8)).unwrap() {
+            Event::Status(s) if s == "Shared notes synchronized" => break,
+            Event::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    };
+    synced();
+    fs::write(&file, "first live edit").unwrap();
+    tx.send(Command::Changed).unwrap();
+    pump(&mut friend, |w| {
+        w.current().unwrap().visible()[PATH] == "first live edit"
+    });
+    drop(friend);
+    let mut friend = guest();
+    pump(&mut friend, |w| w.active);
+    friend
+        .command(Command::Edit(
+            PATH.into(),
+            "first live edit".into(),
+            "reply".into(),
+        ))
+        .unwrap();
+    friend.finish_sync().unwrap();
+    let until = Instant::now() + Duration::from_secs(8);
+    while fs::read_to_string(&file).unwrap() != "reply" {
+        assert!(Instant::now() < until, "owner missed guest reply");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(!folder.join("Other.md").exists());
+    let owner_session = owner.current().unwrap();
+    let snapshot = super::transport::request(
+        owner.client.clone(),
+        &owner_session.endpoint,
+        Some(&owner_session.token),
+        "snapshot",
+        serde_json::json!({}),
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(snapshot["notes"].as_array().unwrap().len(), 2);
+    tx.send(Command::Stop).unwrap();
+    handle.join().unwrap();
+    drop(friend);
+    drop(owner);
+    drop(server.stdin.take());
+    server.wait().unwrap();
+    crate::sync::forget_test_links(folder.canonicalize().unwrap().to_str().unwrap());
+    fs::remove_dir_all(temp.0).unwrap();
+}
